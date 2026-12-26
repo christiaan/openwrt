@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sat, 26 Dec 2026 13:29:26 +0100
+Subject: hwmon: add the temperature sensor of the Intel xRX500 SoCs
+
+The GRX350 and GRX550 have a temperature sensor on the die that nothing
+in this tree reads. The vendor's kernel has a thermal driver for it,
+ltq_thermal.c in Intel's UGW.
+
+The sensor does not run by itself. For a reading the driver selects the
+channel and powers the sensor up, starts a conversion, waits until the
+data register flags the result and powers the sensor down again. Control
+is at 0x100 of the chiptop block and data at 0x104. The steps, the bits
+and the conversion of the 12 bit reading into a temperature are those of
+the vendor's driver, read from the kernel in the firmware of a DrayTek
+Vigor166; a driver for the TP-Link Archer AX50 that is derived from the
+same source has the same.
+
+Different from the vendor's driver: the wait for the result ends after
+50 ms instead of never, the conversion is done in 64 bit as it overflows
+in 32 for readings far below the range, and both channels are offered
+where the vendor's kernel for the Vigor166 only ever reads channel 1.
+One bit of the control register is cleared once as the vendor's driver
+does it; what it is for is not known.
+
+It is a hwmon driver with two temperature inputs. There are no trip
+points and nothing is throttled.
+
+Tested on a DrayTek Vigor166 (GRX350 rev 1.2), loaded into a running
+system whose device tree has no node for the sensor: there the driver
+was built into a module that creates the device and takes the chiptop
+registers by their compatible. The control register read 0x0d8b0008
+before and 0x0d8b0800 after the probe. Both channels give readings:
+57.6 and 58.5 degrees at rest, 61.1 and 62.9 after a minute of load on
+three of the four VPEs, 58.3 and 58.7 a minute later. A reading takes
+11 ms. The binding through the node has not run yet.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/hwmon/Kconfig       |  12 +++
+ drivers/hwmon/Makefile      |   1 +
+ drivers/hwmon/xrx500-temp.c | 171 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 184 insertions(+)
+ create mode 100644 drivers/hwmon/xrx500-temp.c
+
+diff --git a/drivers/hwmon/Kconfig b/drivers/hwmon/Kconfig
+index 4d852e68b474..8d303ace0de7 100644
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -2652,6 +2652,18 @@ config SENSORS_XGENE
+ 	  If you say yes here you get support for the temperature
+ 	  and power sensors for APM X-Gene SoC.
+ 
++config SENSORS_XRX500_TEMP
++	tristate "Intel xRX500 SoC temperature sensor"
++	depends on INTEL_MIPS || COMPILE_TEST
++	depends on HAS_IOMEM
++	select MFD_SYSCON
++	help
++	  If you say yes here you get support for the temperature sensor
++	  on the die of the Intel xRX500 SoCs (GRX350, GRX550).
++
++	  This driver can also be built as a module. If so, the module
++	  will be called xrx500-temp.
++
+ config SENSORS_INTEL_M10_BMC_HWMON
+ 	tristate "Intel MAX10 BMC Hardware Monitoring"
+ 	depends on MFD_INTEL_M10_BMC_CORE
+diff --git a/drivers/hwmon/Makefile b/drivers/hwmon/Makefile
+index 73b2abdcc6dd..042b60afb8b6 100644
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -244,6 +244,7 @@ obj-$(CONFIG_SENSORS_W83L786NG)	+= w83l786ng.o
+ obj-$(CONFIG_SENSORS_WM831X)	+= wm831x-hwmon.o
+ obj-$(CONFIG_SENSORS_WM8350)	+= wm8350-hwmon.o
+ obj-$(CONFIG_SENSORS_XGENE)	+= xgene-hwmon.o
++obj-$(CONFIG_SENSORS_XRX500_TEMP) += xrx500-temp.o
+ 
+ obj-$(CONFIG_SENSORS_OCC)	+= occ/
+ obj-$(CONFIG_SENSORS_PECI)	+= peci/
+diff --git a/drivers/hwmon/xrx500-temp.c b/drivers/hwmon/xrx500-temp.c
+new file mode 100644
+index 000000000000..40af54fb7f3f
+--- /dev/null
++++ b/drivers/hwmon/xrx500-temp.c
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Temperature sensor of the Intel xRX500 SoCs (GRX350, GRX550)
++ *
++ * The sensor has two registers in the chiptop block. It does not run by
++ * itself: it is powered up, a conversion is started, and the reading is
++ * there when the data register says so. The sequence and the conversion of
++ * the reading into a temperature are those of the vendor's thermal driver
++ * (ltq_thermal.c in Intel's UGW).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/hwmon.h>
++#include <linux/math64.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define XRX500_TS_CTRL		0x100
++#define XRX500_TS_CTRL_START	BIT(0)
++/* The vendor driver clears this bit once. What it does is not known. */
++#define XRX500_TS_CTRL_BIT3	BIT(3)
++#define XRX500_TS_CTRL_CHANNEL	GENMASK(10, 8)
++#define XRX500_TS_CTRL_OFF	BIT(11)
++
++#define XRX500_TS_DATA		0x104
++#define XRX500_TS_DATA_CODE	GENMASK(11, 0)
++#define XRX500_TS_DATA_VALID	BIT(31)
++
++struct xrx500_temp {
++	struct regmap *regmap;
++	struct mutex lock;	/* one conversion at a time */
++};
++
++static int xrx500_temp_convert(struct xrx500_temp *ts, int channel, u32 *code)
++{
++	u32 data;
++	int ret, err;
++
++	mutex_lock(&ts->lock);
++
++	ret = regmap_update_bits(ts->regmap, XRX500_TS_CTRL,
++				 XRX500_TS_CTRL_CHANNEL | XRX500_TS_CTRL_OFF |
++				 XRX500_TS_CTRL_START,
++				 FIELD_PREP(XRX500_TS_CTRL_CHANNEL, channel));
++	if (ret)
++		goto unlock;
++	usleep_range(160, 300);
++
++	ret = regmap_set_bits(ts->regmap, XRX500_TS_CTRL, XRX500_TS_CTRL_START);
++	if (!ret) {
++		usleep_range(100, 200);
++		ret = regmap_read_poll_timeout(ts->regmap, XRX500_TS_DATA, data,
++					       data & XRX500_TS_DATA_VALID,
++					       100, 50000);
++	}
++
++	/* Whatever happened: no conversion, powered down */
++	err = regmap_update_bits(ts->regmap, XRX500_TS_CTRL,
++				 XRX500_TS_CTRL_OFF | XRX500_TS_CTRL_START,
++				 XRX500_TS_CTRL_OFF);
++	if (!ret)
++		ret = err;
++	if (!ret)
++		*code = FIELD_GET(XRX500_TS_DATA_CODE, data);
++unlock:
++	mutex_unlock(&ts->lock);
++
++	return ret;
++}
++
++/*
++ * The reading falls as the temperature rises: 3800 is -40 degrees Celsius
++ * and 3421 is 125, with a curve in between. Result in millidegrees.
++ */
++static long xrx500_temp_from_code(u32 code)
++{
++	s64 a = (s64)code - 3800;
++	s64 b = (s64)code - 3421;
++
++	return div_s64(-40000000 - 435356 * a - 360 * a * b, 1000);
++}
++
++static int xrx500_temp_read(struct device *dev, enum hwmon_sensor_types type,
++			    u32 attr, int channel, long *val)
++{
++	struct xrx500_temp *ts = dev_get_drvdata(dev);
++	u32 code;
++	int ret;
++
++	ret = xrx500_temp_convert(ts, channel, &code);
++	if (ret)
++		return ret;
++
++	*val = xrx500_temp_from_code(code);
++
++	return 0;
++}
++
++static const struct hwmon_channel_info * const xrx500_temp_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_ops xrx500_temp_ops = {
++	.visible = 0444,
++	.read = xrx500_temp_read,
++};
++
++static const struct hwmon_chip_info xrx500_temp_chip = {
++	.ops = &xrx500_temp_ops,
++	.info = xrx500_temp_info,
++};
++
++static int xrx500_temp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct xrx500_temp *ts;
++	struct device *hwmon;
++	int ret;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->regmap = syscon_regmap_lookup_by_phandle(dev->of_node,
++						     "intel,syscon");
++	if (IS_ERR(ts->regmap))
++		return dev_err_probe(dev, PTR_ERR(ts->regmap),
++				     "no chiptop registers\n");
++
++	ret = devm_mutex_init(dev, &ts->lock);
++	if (ret)
++		return ret;
++
++	/* As the vendor driver leaves it between two conversions */
++	ret = regmap_update_bits(ts->regmap, XRX500_TS_CTRL,
++				 XRX500_TS_CTRL_START | XRX500_TS_CTRL_BIT3 |
++				 XRX500_TS_CTRL_OFF, XRX500_TS_CTRL_OFF);
++	if (ret)
++		return ret;
++
++	hwmon = devm_hwmon_device_register_with_info(dev, "xrx500_temp", ts,
++						     &xrx500_temp_chip, NULL);
++
++	return PTR_ERR_OR_ZERO(hwmon);
++}
++
++static const struct of_device_id xrx500_temp_of_match[] = {
++	{ .compatible = "intel,xrx500-temp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, xrx500_temp_of_match);
++
++static struct platform_driver xrx500_temp_driver = {
++	.probe = xrx500_temp_probe,
++	.driver = {
++		.name = "xrx500-temp",
++		.of_match_table = xrx500_temp_of_match,
++	},
++};
++module_platform_driver(xrx500_temp_driver);
++
++MODULE_DESCRIPTION("Temperature sensor of the Intel xRX500 SoCs");
++MODULE_LICENSE("GPL");

@@ -64,3 +64,21 @@ define KernelPackage/dsa-lantiq-gswip-xrx500/description
 endef
 
 $(eval $(call KernelPackage,dsa-lantiq-gswip-xrx500))
+
+
+define KernelPackage/hwmon-xrx500-temp
+  SUBMENU:=$(HWMON_MENU)
+  TITLE:=Temperature sensor of the Intel xRX500 SoCs
+  KCONFIG:=CONFIG_SENSORS_XRX500_TEMP
+  FILES:=$(LINUX_DIR)/drivers/hwmon/xrx500-temp.ko
+  DEPENDS:=@TARGET_intel_mips +kmod-hwmon-core
+  AUTOLOAD:=$(call AutoProbe,xrx500-temp)
+endef
+
+define KernelPackage/hwmon-xrx500-temp/description
+  Kernel support for the temperature sensor on the die of the GRX350 and
+  GRX550, as a hwmon device with two inputs. It binds only where the device
+  tree of the board enables the sensor.
+endef
+
+$(eval $(call KernelPackage,hwmon-xrx500-temp))
