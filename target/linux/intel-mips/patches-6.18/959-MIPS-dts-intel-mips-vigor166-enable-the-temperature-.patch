@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sat, 26 Dec 2026 13:46:00 +0100
+Subject: MIPS: dts: intel-mips: vigor166: enable the temperature sensor
+
+The sensor of the SoC gives sensible readings on this board: both
+channels around 58 degrees in a closed case at rest, a few degrees more
+under load. Enable it.
+
+A Vigor166 started with this node: the driver binds, and two minutes
+after the start, without a DSL line, the channels read 57 and 58
+degrees.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ arch/mips/boot/dts/intel-mips/draytek_vigor166.dts | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+index ed546afe808f..8d3bb3ed6025 100644
+--- a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
++++ b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+@@ -145,6 +145,10 @@ &cbm {
+  * chip-select output 1 ("sf probe 1" in the boot loader). No pinctrl
+  * state is requested, so the pins stay as they are.
+  */
++&tsens {
++	status = "okay";
++};
++
+ &ssc0 {
+ 	/*
+ 	 * The driver numbers the chip-select outputs from base-cs. Its
