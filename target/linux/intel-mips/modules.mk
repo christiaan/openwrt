@@ -71,14 +71,15 @@ define KernelPackage/hwmon-xrx500-temp
   TITLE:=Temperature sensor of the Intel xRX500 SoCs
   KCONFIG:=CONFIG_SENSORS_XRX500_TEMP
   FILES:=$(LINUX_DIR)/drivers/hwmon/xrx500-temp.ko
-  DEPENDS:=@TARGET_intel_mips +kmod-hwmon-core
+  DEPENDS:=@TARGET_intel_mips +kmod-hwmon-core +kmod-thermal
   AUTOLOAD:=$(call AutoProbe,xrx500-temp)
 endef
 
 define KernelPackage/hwmon-xrx500-temp/description
   Kernel support for the temperature sensor on the die of the GRX350 and
   GRX550, as a hwmon device with two inputs. It binds only where the device
-  tree of the board enables the sensor.
+  tree of the board enables the sensor. There the kernel also watches both
+  inputs as thermal zones and powers the system off at 125 degrees.
 endef
 
 $(eval $(call KernelPackage,hwmon-xrx500-temp))

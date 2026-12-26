@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sat, 26 Dec 2026 13:54:45 +0100
+Subject: hwmon: xrx500-temp: offer the channels to thermal zones
+
+Let the hwmon core register the two channels as thermal sensors, so
+that a device tree can put a thermal zone with trip points on them. The
+vendor's kernel has such a zone and nothing else: it reads the sensor
+once a second, lowers the CPU clock at 115 degrees and shuts down at
+125.
+
+Without thermal zones in the device tree, or without CONFIG_THERMAL_OF,
+nothing changes.
+
+Run on a Vigor166 with the zones of the following patch: each zone
+shows the reading of its channel.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/hwmon/xrx500-temp.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/hwmon/xrx500-temp.c b/drivers/hwmon/xrx500-temp.c
+index 40af54fb7f3f..ff74284f3db4 100644
+--- a/drivers/hwmon/xrx500-temp.c
++++ b/drivers/hwmon/xrx500-temp.c
+@@ -104,6 +104,7 @@ static int xrx500_temp_read(struct device *dev, enum hwmon_sensor_types type,
+ }
+ 
+ static const struct hwmon_channel_info * const xrx500_temp_info[] = {
++	HWMON_CHANNEL_INFO(chip, HWMON_C_REGISTER_TZ),
+ 	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT, HWMON_T_INPUT),
+ 	NULL
+ };
