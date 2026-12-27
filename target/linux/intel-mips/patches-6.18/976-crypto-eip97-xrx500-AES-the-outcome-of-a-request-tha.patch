@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 15:55:26 +0100
+Subject: crypto: eip97-xrx500: AES: the outcome of a request that was taken
+ comes by its callback
+
+mtk_aes_handle_queue() returned what the start of a request returned.
+When the start failed, say for want of room in the bounce buffer, the
+request had been taken from the queue and was ended with its callback,
+and then the same error was returned as well. The caller was told
+twice, and one who goes by the return value frees or reuses a request
+whose callback has run or is about to. The request that was started
+need not even be the one that was handed in.
+
+Return what the queue said when it took the request, as
+mtk_sha_handle_queue() does. From then on the callback tells how the
+request ended and nothing else does.
+
+Both queues now start a request, and with it call a callback, with
+bottom halves off, whatever context the caller is in.
+
+Tested on a Vigor166 (GRX350): a GCM request of 70000 bytes that does
+not fit the bounce buffer came back with -ENOMEM as the return value
+and once more by its callback; now with -EINPROGRESS and -ENOMEM by the
+callback, once.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 12 +++++++++++-
+ drivers/crypto/eip97-xrx500/eip97-sha.c |  3 +++
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 1c4b45a785a7..699e268ecbb3 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -569,6 +569,8 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	if (!areq)
+ 		return ret;
+ 
++	/* A callback is called as from a softirq, whoever calls this. */
++	local_bh_disable();
+ 	if (backlog)
+ 		crypto_request_complete(backlog, -EINPROGRESS);
+ 
+@@ -577,9 +579,17 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	aes->areq = areq;
+ 	aes->ctx = ctx;
+ 
+-	ret = ctx->start(cryp, aes);
++	ctx->start(cryp, aes);
+ 	aes->starting = false;
++	local_bh_enable();
+ 
++	/*
++	 * What the queue said when it took the request, as in
++	 * mtk_sha_handle_queue(). How a request that was taken ends, its
++	 * callback says and nothing else: what start() returns is the end of
++	 * the request that was started, which need not be the new one, and
++	 * if it failed its callback has been called already.
++	 */
+ 	return ret;
+ }
+ 
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index 7e6272a7a223..72677d894553 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -427,12 +427,15 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 	if (!async_req)
+ 		return ret;
+ 
++	/* A callback is called as from a softirq, whoever calls this. */
++	local_bh_disable();
+ 	if (backlog)
+ 		crypto_request_complete(backlog, -EINPROGRESS);
+ 
+ 	sha->req = ahash_request_cast(async_req);
+ 	mtk_sha_step(cryp, sha);
+ 	sha->starting = false;
++	local_bh_enable();
+ 
+ 	return ret;
+ }

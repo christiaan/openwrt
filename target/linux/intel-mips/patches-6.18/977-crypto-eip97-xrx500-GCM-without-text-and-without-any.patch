@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 15:55:26 +0100
+Subject: crypto: eip97-xrx500: GCM without text, and without anything
+
+Associated data and no text is what MACsec without encryption asks
+for, and an empty record of TLS 1.2. The token had an instruction for
+the text all the same, one of no bytes, and the engine takes that for
+an error when the associated data end on a word: encrypting failed
+with 16, 20 and 32 bytes of them and worked with 1, 13, 1514 and 9018.
+Leave the instruction out when there is no text and mark the
+associated data as the last the hash gets.
+
+Neither text nor associated data was refused with -EINVAL, which the
+GCM of the kernel does not do. The engine cannot be handed a packet
+of no bytes, and the tag is then just the first counter block,
+encrypted: compute it here.
+
+Tested on a Vigor166 (GRX350) against results from another machine:
+associated data of 1, 13, 16, 20, 32, 1514 and 9018 bytes without
+text, text of 1 to 16384 bytes without associated data, and neither,
+with keys of 128 and 256 bits, in place and with a destination of its
+own, a wrong tag refused each time.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 54 ++++++++++++++++++++++---
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 699e268ecbb3..a08f7943026f 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -40,6 +40,8 @@
+ #define AES_CMD2		mtk_w32(0xe4a63806)
+ /* AES-GCM command token */
+ #define AES_GCM_CMD0		mtk_w32(0x0b000000)
++/* in CMD0: the associated data are the last the hash gets, no text follows */
++#define AES_GCM_CMD0_LAST	mtk_w32(0x00020000)
+ #define AES_GCM_CMD1		mtk_w32(0xa0800000)
+ #define AES_GCM_CMD2		mtk_w32(0x25000010)
+ #define AES_GCM_CMD3		mtk_w32(0x0f020000)
+@@ -989,10 +991,16 @@ static void mtk_aes_gcm_info_init(struct mtk_cryp *cryp,
+ 
+ 	aes->rctx->ct_hdr = AES_CT_CTRL_HDR | mtk_w32(len);
+ 
+-	info->cmd[cnt++] = AES_GCM_CMD0 | mtk_w32(req->assoclen);
++	/*
++	 * Without text there is no instruction for text: one of no bytes is
++	 * an error to the engine when the associated data end on a word.
++	 */
++	info->cmd[cnt++] = AES_GCM_CMD0 | mtk_w32(req->assoclen) |
++			   (aes->rctx->textlen ? 0 : AES_GCM_CMD0_LAST);
+ 	info->cmd[cnt++] = AES_GCM_CMD1 | mtk_w32(req->assoclen);
+ 	info->cmd[cnt++] = AES_GCM_CMD2;
+-	info->cmd[cnt++] = AES_GCM_CMD3 | mtk_w32(aes->rctx->textlen);
++	if (aes->rctx->textlen)
++		info->cmd[cnt++] = AES_GCM_CMD3 | mtk_w32(aes->rctx->textlen);
+ 
+ 	if (aes->flags & AES_FLAGS_ENCRYPT) {
+ 		info->cmd[cnt++] = AES_GCM_CMD4 | mtk_w32(authsize);
+@@ -1104,7 +1112,6 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	return mtk_aes_map(cryp, aes);
+ }
+ 
+-/* Todo: GMAC */
+ static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ {
+ 	struct aead_request *req = aead_request_cast(aes->areq);
+@@ -1130,6 +1137,44 @@ static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	return mtk_aes_gcm_dma(cryp, aes, req->src, req->dst, len);
+ }
+ 
++/*
++ * Neither text nor associated data. The engine cannot be handed a packet of
++ * no bytes, and there is little to compute: GHASH of nothing is zero, so
++ * the tag is the first counter block, encrypted.
++ */
++static int mtk_aes_gcm_empty(struct aead_request *req,
++			     struct mtk_aes_base_ctx *ctx, bool enc,
++			     u32 authsize)
++{
++	u8 key[AES_MAX_KEY_SIZE], j0[AES_BLOCK_SIZE], tag[AES_BLOCK_SIZE];
++	u8 got[AES_BLOCK_SIZE];
++	struct crypto_aes_ctx aes_ctx;
++	int i, err;
++
++	/* the key is kept as the engine wants it, see mtk_state_copy() */
++	for (i = 0; i < ctx->keylen; i++)
++		put_unaligned_le32(ctx->key[i], key + 4 * i);
++	err = aes_expandkey(&aes_ctx, key, 4 * ctx->keylen);
++	memzero_explicit(key, sizeof(key));
++	if (err)
++		return err;
++
++	memcpy(j0, req->iv, GCM_AES_IV_SIZE);
++	put_unaligned_be32(1, j0 + GCM_AES_IV_SIZE);
++	aes_encrypt(&aes_ctx, tag, j0);
++	memzero_explicit(&aes_ctx, sizeof(aes_ctx));
++
++	if (enc) {
++		scatterwalk_map_and_copy(tag, req->dst, 0, authsize, 1);
++	} else {
++		scatterwalk_map_and_copy(got, req->src, 0, authsize, 0);
++		if (crypto_memneq(got, tag, authsize))
++			err = -EBADMSG;
++	}
++	memzero_explicit(tag, sizeof(tag));
++	return err;
++}
++
+ static int mtk_aes_gcm_crypt(struct aead_request *req, u64 mode)
+ {
+ 	struct mtk_aes_base_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
+@@ -1150,9 +1195,8 @@ static int mtk_aes_gcm_crypt(struct aead_request *req, u64 mode)
+ 	if (req->assoclen + req->cryptlen + AES_BLOCK_SIZE > MTK_PKT_MAX)
+ 		return -EINVAL;
+ 
+-	/* Empty messages are not supported yet */
+ 	if (!rctx->textlen && !req->assoclen)
+-		return -EINVAL;
++		return mtk_aes_gcm_empty(req, ctx, enc, authsize);
+ 
+ 	rctx->mode = AES_FLAGS_GCM | mode;
+ 
