@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 13:32:46 +0100
+Subject: crypto: eip97-xrx500: a bounce buffer of 64 KiB, and no packet over
+ 17 bits
+
+Requests whose pieces are not whole blocks or not aligned go through a
+bounce buffer, and that was four pages. With pages of 4 KiB that is
+16384 bytes, and a request that needs more ends with -ENOMEM. A TLS 1.3
+record needs more: 5 bytes of header as associated data, up to 16385
+bytes of text and the tag are 16406, and with five bytes in front
+nothing of it is aligned. Make the buffer 64 KiB whatever the page
+size, which is also the largest packet IPsec hands in.
+
+The pages were freed with free_page(), so all but the first stayed
+allocated when the driver went. free_pages() with the order.
+
+A packet of the engine has its length in 17 bits, in the descriptor
+and in the token. A longer request spilled into the bits next to it
+and came back without an error and with the wrong result. Such
+requests are now refused with -EINVAL when they are handed in.
+
+Tested on a Vigor166 (GRX350): GCM with 5 bytes of associated data and
+16385 bytes of text and with 13 and 60000, CTR with 20001 bytes, each
+against results computed on another machine, and a request of 144 KiB
+that has to be refused. The driver before this change fails all of
+these; with it 484 checks pass.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 22 +++++++++++++++-----
+ drivers/crypto/eip97-xrx500/eip97-platform.h |  4 ++++
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index f8576167d081..10d611344da9 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -15,9 +15,14 @@
+ #include "eip97-platform.h"
+ 
+ #define AES_QUEUE_SIZE		512
+-#define AES_BUF_ORDER		2
+-#define AES_BUF_SIZE		((PAGE_SIZE << AES_BUF_ORDER) \
+-				& ~(AES_BLOCK_SIZE - 1))
++/*
++ * The bounce buffer for requests that the engine cannot take from where
++ * they are: pieces that are not whole blocks or not aligned. 64 KiB is the
++ * largest packet IPsec hands in, and well above a TLS record, which with
++ * its header and tag is 22 bytes more than 16 KiB.
++ */
++#define AES_BUF_SIZE		SZ_64K
++#define AES_BUF_ORDER		get_order(AES_BUF_SIZE)
+ #define AES_MAX_STATE_BUF_SIZE	SIZE_IN_WORDS(AES_KEYSIZE_256 + \
+ 				AES_BLOCK_SIZE * 2)
+ #define AES_MAX_CT_SIZE		6
+@@ -693,6 +698,10 @@ static int mtk_aes_crypt(struct skcipher_request *req, u64 mode)
+ 	if (!cryp)
+ 		return -ENODEV;
+ 
++	/* A packet of the engine has its length in 17 bits. */
++	if (req->cryptlen > MTK_PKT_MAX - AES_BLOCK_SIZE)
++		return -EINVAL;
++
+ 	rctx = skcipher_request_ctx(req);
+ 	rctx->mode = mode;
+ 
+@@ -976,6 +985,9 @@ static int mtk_aes_gcm_crypt(struct aead_request *req, u64 mode)
+ 	/* Compute text length. */
+ 	rctx->textlen = req->cryptlen - (enc ? 0 : gctx->authsize);
+ 
++	if (req->assoclen + req->cryptlen + AES_BLOCK_SIZE > MTK_PKT_MAX)
++		return -EINVAL;
++
+ 	/* Empty messages are not supported yet */
+ 	if (!rctx->textlen && !req->assoclen)
+ 		return -EINVAL;
+@@ -1169,7 +1181,7 @@ static int mtk_aes_record_init(struct mtk_cryp *cryp)
+ 
+ err_cleanup:
+ 	for (; i--; ) {
+-		free_page((unsigned long)aes[i]->buf);
++		free_pages((unsigned long)aes[i]->buf, AES_BUF_ORDER);
+ 		kfree(aes[i]);
+ 	}
+ 
+@@ -1184,7 +1196,7 @@ static void mtk_aes_record_free(struct mtk_cryp *cryp)
+ 		tasklet_kill(&cryp->aes[i]->done_task);
+ 		tasklet_kill(&cryp->aes[i]->queue_task);
+ 
+-		free_page((unsigned long)cryp->aes[i]->buf);
++		free_pages((unsigned long)cryp->aes[i]->buf, AES_BUF_ORDER);
+ 		kfree(cryp->aes[i]);
+ 	}
+ }
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index ad1f53a55be0..9979c37b3b92 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -21,6 +21,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/scatterlist.h>
++#include <linux/sizes.h>
+ #include <linux/unaligned.h>
+ #include "eip97-regs.h"
+ 
+@@ -50,6 +51,9 @@
+ #define mtk_w32(x)		((u32)(x))
+ #define MTK_DMA_SWAP_DATA	BIT(8)
+ 
++/* The length of a packet has 17 bits in descriptor and token. */
++#define MTK_PKT_MAX		GENMASK(16, 0)
++
+ static inline void mtk_state_copy(u32 *dst, const void *src, unsigned int len)
+ {
+ 	unsigned int i;
