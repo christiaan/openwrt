@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 16:59:08 +0100
+Subject: crypto: eip97-xrx500: free the record whose buffer could not be
+ allocated
+
+When the record of the AES ring was there and its bounce buffer could
+not be had, the cleanup freed the records before it and not this one.
+With one record, which is what there is, it freed nothing.
+
+Go down from the entry that failed, and skip one that is not there.
+
+Found by reading; an allocation that fails was not provoked.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 311771f1b80e..33f7588449e1 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -1477,9 +1477,13 @@ static int mtk_aes_record_init(struct mtk_cryp *cryp)
+ 	return 0;
+ 
+ err_cleanup:
+-	for (; i--; ) {
++	/* the entry that failed too: it may be there without its buffer */
++	for (; i >= 0; i--) {
++		if (!aes[i])
++			continue;
+ 		free_pages((unsigned long)aes[i]->buf, AES_BUF_ORDER);
+ 		kfree(aes[i]);
++		aes[i] = NULL;
+ 	}
+ 
+ 	return err;

@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 16:59:08 +0100
+Subject: crypto: eip97-xrx500: GCM: the tag lengths the kernel allows
+
+setauthsize took 8, 12 and 16 bytes. The kernel allows 4, 8, 12, 13,
+14, 15 and 16 for GCM: use crypto_gcm_check_authsize().
+
+The engine does them all. But it writes whole words, and with a tag of
+13, 14 or 15 bytes it would write up to three bytes past the result.
+Such a request goes through the bounce buffer, from which only the
+result is copied.
+
+Tested on a Vigor166 (GRX350): tags of 4, 8, 12, 13, 14 and 15 bytes
+with every GCM vector up to 4000 bytes of text, in place with the list
+ending where the result ends and the memory behind it filled before:
+encrypted, decrypted, and a wrong tag refused. 4, 13, 14 and 15 had
+been refused by setauthsize.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 36 +++++++++++++------------
+ 1 file changed, 19 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 33f7588449e1..2e9a681b4f64 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -1087,7 +1087,9 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 			   struct scatterlist *src, struct scatterlist *dst,
+ 			   size_t len)
+ {
+-	bool src_aligned, dst_aligned;
++	struct aead_request *req = aead_request_cast(aes->areq);
++	u32 authsize = crypto_aead_authsize(crypto_aead_reqtfm(req));
++	bool src_aligned = false, dst_aligned = false;
+ 
+ 	mtk_aes_dma_init(aes, src, dst);
+ 
+@@ -1098,13 +1100,20 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	 * is the larger of the two, which the bounce buffer has to hold.
+ 	 * A destination of its own need not have room for more than is
+ 	 * written into it.
++	 *
++	 * The engine writes whole words. With a tag that is not a number of
++	 * words it would write past the result, so such a request does not
++	 * get at the memory of the caller directly.
+ 	 */
+-	src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
+-	if (src == dst)
+-		dst_aligned = src_aligned;
+-	else
+-		dst_aligned = mtk_aes_check_aligned(dst, min(len, aes->out_len),
+-						    &aes->dst);
++	if (IS_ALIGNED(authsize, sizeof(u32))) {
++		src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
++		if (src == dst)
++			dst_aligned = src_aligned;
++		else
++			dst_aligned = mtk_aes_check_aligned(dst,
++							    min(len, aes->out_len),
++							    &aes->dst);
++	}
+ 
+ 	/*
+ 	 * When it encrypts, the engine writes the tag behind the text. The
+@@ -1310,20 +1319,13 @@ static int mtk_aes_gcm_setkey(struct crypto_aead *aead, const u8 *key,
+ /*
+  * The length of the tag is the one the crypto API keeps for the transform,
+  * read when a request comes; a copy here would be wrong for everyone who
+- * never sets it and takes the default.
++ * never sets it and takes the default. Allowed is what the kernel allows
++ * for GCM.
+  */
+ static int mtk_aes_gcm_setauthsize(struct crypto_aead *aead,
+ 				   u32 authsize)
+ {
+-	/* Same as crypto_gcm_authsize() from crypto/gcm.c */
+-	switch (authsize) {
+-	case 8:
+-	case 12:
+-	case 16:
+-		return 0;
+-	default:
+-		return -EINVAL;
+-	}
++	return crypto_gcm_check_authsize(authsize);
+ }
+ 
+ static int mtk_aes_gcm_encrypt(struct aead_request *req)
