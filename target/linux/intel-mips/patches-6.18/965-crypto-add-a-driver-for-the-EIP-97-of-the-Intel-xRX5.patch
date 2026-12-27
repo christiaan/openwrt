@@ -1,0 +1,2411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 12:17:29 +0100
+Subject: crypto: add a driver for the EIP-97 of the Intel xRX500
+
+The xRX500 SoCs have an EIP-97 packet engine. crypto_safexcel knows the
+engine but cannot use this one: its command descriptor has sixteen
+words, the command FIFO here holds sixteen words, and the driver wants
+room for one descriptor more than it fetches. It also describes what it
+hands to the engine with bit fields that only have a little-endian
+layout, and these SoCs are big-endian.
+
+This is the MediaTek driver for the same engine instead,
+drivers/crypto/mediatek as it was in Linux 5.11, the last release that
+had it. Its descriptor has six words and names the token by address,
+so one fits. Of that driver this is the platform part and AES in ECB,
+CBC, CTR and GCM mode; OFB and CFB are gone from the kernel, and the
+hash part needs its request state reworked for the hash interface of
+today before it can come.
+
+What had to change, each found or confirmed on a GRX350:
+
+- Words that the engine reads as numbers - descriptors, tokens, the
+  control words of a context - reach it in the byte order of the CPU.
+  Packet data needs the byte swap of the ring managers, bit 8 of
+  CDR_DMA_CFG and RDR_DMA_CFG, which exist in this configuration but
+  are not in the register lists of either driver. Keys and IVs are
+  little-endian numbers to the engine, the hash key of GCM a
+  big-endian one. Bit 8 of the engine's own MST_CTRL swaps a whole
+  context, control words included, and stays off.
+- Only the first two ring interrupt controllers have a line to the
+  interrupt controller of the SoC. So there are two rings instead of
+  four, one of them kept for the hash part.
+- Bit 21 of the token header lets the engine keep a context when the
+  next packet names the same address. A transform keeps its context in
+  place while key and IV change, so the bit is off.
+- A request is completed through crypto_request_complete(). The call
+  of 5.11 still compiles and then hands the callback the wrong pointer.
+- When it encrypts, GCM made room for the tag with le32_add_cpu() on a
+  word that is not little-endian here, and had the engine write the tag
+  behind what was mapped for DMA. The last piece of the destination now
+  grows by the tag and is mapped with it, or the request takes the
+  bounce buffer.
+- CBC and CTR hand back the IV for what follows.
+
+Tested on a Vigor166 (GRX350) with a module that takes each algorithm
+by its driver name and compares with results computed on another
+machine: keys of 128, 192 and 256 bits, up to 4001 bytes, in one piece,
+in two pieces of memory, split at an odd place and as two requests that
+chain through the IV; for GCM with 0 to 32 bytes of associated data and
+with a wrong tag, which is refused. 240 checks, one interrupt each.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/Kconfig                       |   15 +
+ drivers/crypto/Makefile                      |    1 +
+ drivers/crypto/eip97-xrx500/Makefile         |    3 +
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 1281 ++++++++++++++++++
+ drivers/crypto/eip97-xrx500/eip97-platform.c |  570 ++++++++
+ drivers/crypto/eip97-xrx500/eip97-platform.h |  230 ++++
+ drivers/crypto/eip97-xrx500/eip97-regs.h     |  190 +++
+ 7 files changed, 2290 insertions(+)
+ create mode 100644 drivers/crypto/eip97-xrx500/Makefile
+ create mode 100644 drivers/crypto/eip97-xrx500/eip97-aes.c
+ create mode 100644 drivers/crypto/eip97-xrx500/eip97-platform.c
+ create mode 100644 drivers/crypto/eip97-xrx500/eip97-platform.h
+ create mode 100644 drivers/crypto/eip97-xrx500/eip97-regs.h
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+index b8c379d80863..686a3def5d77 100644
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -801,6 +801,21 @@ config CRYPTO_DEV_SAFEXCEL
+ 	  SHA384 and SHA512 hash algorithms for both basic hash and HMAC.
+ 	  Additionally, it accelerates combined AES-CBC/HMAC-SHA AEAD operations.
+ 
++config CRYPTO_DEV_EIP97_XRX500
++	tristate "Intel xRX500 EIP-97 cryptographic engine driver"
++	depends on INTEL_MIPS || COMPILE_TEST
++	depends on HAS_IOMEM
++	select CRYPTO_LIB_AES
++	select CRYPTO_AEAD
++	select CRYPTO_SKCIPHER
++	help
++	  This driver is for the EIP-97 cryptographic engine in the Intel
++	  xRX500 SoCs (GRX350, GRX550). It accelerates AES in ECB, CBC, CTR
++	  and GCM mode.
++
++	  To compile it as a module, choose M here: the module will be
++	  called eip97-xrx500.
++
+ config CRYPTO_DEV_ARTPEC6
+ 	tristate "Support for Axis ARTPEC-6/7 hardware crypto acceleration."
+ 	depends on ARM && (ARCH_ARTPEC || COMPILE_TEST)
+diff --git a/drivers/crypto/Makefile b/drivers/crypto/Makefile
+index 170e10b18f9b..516177c00c0b 100644
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -41,6 +41,7 @@ obj-$(CONFIG_CRYPTO_DEV_VIRTIO) += virtio/
+ #obj-$(CONFIG_CRYPTO_DEV_VMX) += vmx/
+ obj-$(CONFIG_CRYPTO_DEV_BCM_SPU) += bcm/
+ obj-y += inside-secure/
++obj-$(CONFIG_CRYPTO_DEV_EIP97_XRX500) += eip97-xrx500/
+ obj-$(CONFIG_CRYPTO_DEV_ARTPEC6) += axis/
+ obj-y += xilinx/
+ obj-y += hisilicon/
+diff --git a/drivers/crypto/eip97-xrx500/Makefile b/drivers/crypto/eip97-xrx500/Makefile
+new file mode 100644
+index 000000000000..1b7181aa8a4a
+--- /dev/null
++++ b/drivers/crypto/eip97-xrx500/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_CRYPTO_DEV_EIP97_XRX500) += eip97-xrx500.o
++eip97-xrx500-y := eip97-platform.o eip97-aes.o
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+new file mode 100644
+index 000000000000..011889a61e8f
+--- /dev/null
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -0,0 +1,1281 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Cryptographic API.
++ *
++ * Driver for EIP97 AES acceleration.
++ *
++ * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ *
++ * Some ideas are from atmel-aes.c drivers.
++ */
++
++#include <crypto/aes.h>
++#include <crypto/gcm.h>
++#include <crypto/internal/skcipher.h>
++#include "eip97-platform.h"
++
++#define AES_QUEUE_SIZE		512
++#define AES_BUF_ORDER		2
++#define AES_BUF_SIZE		((PAGE_SIZE << AES_BUF_ORDER) \
++				& ~(AES_BLOCK_SIZE - 1))
++#define AES_MAX_STATE_BUF_SIZE	SIZE_IN_WORDS(AES_KEYSIZE_256 + \
++				AES_BLOCK_SIZE * 2)
++#define AES_MAX_CT_SIZE		6
++
++/*
++ * Bit 21 would tell the engine to keep the context it has when the next
++ * packet names the same address. The context of a transform stays where it
++ * is while its key and IV change, so it has to be fetched every time.
++ */
++#define AES_CT_CTRL_HDR		mtk_w32(0x00020000)
++
++/* AES-CBC/ECB/CTR/OFB/CFB command token */
++#define AES_CMD0		mtk_w32(0x05000000)
++#define AES_CMD1		mtk_w32(0x2d060000)
++#define AES_CMD2		mtk_w32(0xe4a63806)
++/* AES-GCM command token */
++#define AES_GCM_CMD0		mtk_w32(0x0b000000)
++#define AES_GCM_CMD1		mtk_w32(0xa0800000)
++#define AES_GCM_CMD2		mtk_w32(0x25000010)
++#define AES_GCM_CMD3		mtk_w32(0x0f020000)
++#define AES_GCM_CMD4		mtk_w32(0x21e60000)
++#define AES_GCM_CMD5		mtk_w32(0x40e60000)
++#define AES_GCM_CMD6		mtk_w32(0xd0070000)
++
++/* AES transform information word 0 fields */
++#define AES_TFM_BASIC_OUT	mtk_w32(0x4 << 0)
++#define AES_TFM_BASIC_IN	mtk_w32(0x5 << 0)
++#define AES_TFM_GCM_OUT		mtk_w32(0x6 << 0)
++#define AES_TFM_GCM_IN		mtk_w32(0xf << 0)
++#define AES_TFM_SIZE(x)		mtk_w32((x) << 8)
++#define AES_TFM_128BITS		mtk_w32(0xb << 16)
++#define AES_TFM_192BITS		mtk_w32(0xd << 16)
++#define AES_TFM_256BITS		mtk_w32(0xf << 16)
++#define AES_TFM_GHASH_DIGEST	mtk_w32(0x2 << 21)
++#define AES_TFM_GHASH		mtk_w32(0x4 << 23)
++/* AES transform information word 1 fields */
++#define AES_TFM_ECB		mtk_w32(0x0 << 0)
++#define AES_TFM_CBC		mtk_w32(0x1 << 0)
++#define AES_TFM_OFB		mtk_w32(0x4 << 0)
++#define AES_TFM_CFB128		mtk_w32(0x5 << 0)
++#define AES_TFM_CTR_INIT	mtk_w32(0x2 << 0)	/* init counter to 1 */
++#define AES_TFM_CTR_LOAD	mtk_w32(0x6 << 0)	/* load/reuse counter */
++#define AES_TFM_3IV		mtk_w32(0x7 << 5)	/* using IV 0-2 */
++#define AES_TFM_FULL_IV		mtk_w32(0xf << 5)	/* using IV 0-3 */
++#define AES_TFM_IV_CTR_MODE	mtk_w32(0x1 << 10)
++#define AES_TFM_ENC_HASH	mtk_w32(0x1 << 17)
++
++/* AES flags */
++#define AES_FLAGS_CIPHER_MSK	GENMASK(4, 0)
++#define AES_FLAGS_ECB		BIT(0)
++#define AES_FLAGS_CBC		BIT(1)
++#define AES_FLAGS_CTR		BIT(2)
++#define AES_FLAGS_OFB		BIT(3)
++#define AES_FLAGS_CFB128	BIT(4)
++#define AES_FLAGS_GCM		BIT(5)
++#define AES_FLAGS_ENCRYPT	BIT(6)
++#define AES_FLAGS_BUSY		BIT(7)
++
++#define AES_AUTH_TAG_ERR	mtk_w32(BIT(26))
++
++/**
++ * mtk_aes_info - hardware information of AES
++ * @cmd:	command token, hardware instruction
++ * @tfm:	transform state of cipher algorithm.
++ * @state:	contains keys and initial vectors.
++ *
++ * Memory layout of GCM buffer:
++ * /-----------\
++ * |  AES KEY  | 128/196/256 bits
++ * |-----------|
++ * |  HASH KEY | a string 128 zero bits encrypted using the block cipher
++ * |-----------|
++ * |    IVs    | 4 * 4 bytes
++ * \-----------/
++ *
++ * The engine requires all these info to do:
++ * - Commands decoding and control of the engine's data path.
++ * - Coordinating hardware data fetch and store operations.
++ * - Result token construction and output.
++ */
++struct mtk_aes_info {
++	u32 cmd[AES_MAX_CT_SIZE];
++	u32 tfm[2];
++	u32 state[AES_MAX_STATE_BUF_SIZE];
++};
++
++struct mtk_aes_reqctx {
++	u64 mode;
++	/* CBC decryption: the last block of ciphertext, the IV to hand back */
++	u8 iv_out[AES_BLOCK_SIZE];
++};
++
++struct mtk_aes_base_ctx {
++	struct mtk_cryp *cryp;
++	u32 keylen;
++	u32 key[12];
++	u32 keymode;
++
++	mtk_aes_fn start;
++
++	struct mtk_aes_info info;
++	dma_addr_t ct_dma;
++	dma_addr_t tfm_dma;
++
++	u32 ct_hdr;
++	u32 ct_size;
++};
++
++struct mtk_aes_ctx {
++	struct mtk_aes_base_ctx	base;
++};
++
++struct mtk_aes_ctr_ctx {
++	struct mtk_aes_base_ctx base;
++
++	__be32	iv[AES_BLOCK_SIZE / sizeof(u32)];
++	size_t offset;
++	struct scatterlist src[2];
++	struct scatterlist dst[2];
++};
++
++struct mtk_aes_gcm_ctx {
++	struct mtk_aes_base_ctx base;
++
++	u32 authsize;
++	size_t textlen;
++};
++
++struct mtk_aes_drv {
++	struct list_head dev_list;
++	/* Device list lock */
++	spinlock_t lock;
++};
++
++static struct mtk_aes_drv mtk_aes = {
++	.dev_list = LIST_HEAD_INIT(mtk_aes.dev_list),
++	.lock = __SPIN_LOCK_UNLOCKED(mtk_aes.lock),
++};
++
++static inline u32 mtk_aes_read(struct mtk_cryp *cryp, u32 offset)
++{
++	return readl_relaxed(cryp->base + offset);
++}
++
++static inline void mtk_aes_write(struct mtk_cryp *cryp,
++				 u32 offset, u32 value)
++{
++	writel_relaxed(value, cryp->base + offset);
++}
++
++static struct mtk_cryp *mtk_aes_find_dev(struct mtk_aes_base_ctx *ctx)
++{
++	struct mtk_cryp *cryp = NULL;
++	struct mtk_cryp *tmp;
++
++	spin_lock_bh(&mtk_aes.lock);
++	if (!ctx->cryp) {
++		list_for_each_entry(tmp, &mtk_aes.dev_list, aes_list) {
++			cryp = tmp;
++			break;
++		}
++		ctx->cryp = cryp;
++	} else {
++		cryp = ctx->cryp;
++	}
++	spin_unlock_bh(&mtk_aes.lock);
++
++	return cryp;
++}
++
++static inline size_t mtk_aes_padlen(size_t len)
++{
++	len &= AES_BLOCK_SIZE - 1;
++	return len ? AES_BLOCK_SIZE - len : 0;
++}
++
++static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
++				  struct mtk_aes_dma *dma)
++{
++	int nents;
++
++	if (!IS_ALIGNED(len, AES_BLOCK_SIZE))
++		return false;
++
++	for (nents = 0; sg; sg = sg_next(sg), ++nents) {
++		if (!IS_ALIGNED(sg->offset, sizeof(u32)))
++			return false;
++
++		if (len <= sg->length) {
++			if (!IS_ALIGNED(len, AES_BLOCK_SIZE))
++				return false;
++
++			dma->nents = nents + 1;
++			dma->remainder = sg->length - len;
++			sg->length = len;
++			return true;
++		}
++
++		if (!IS_ALIGNED(sg->length, AES_BLOCK_SIZE))
++			return false;
++
++		len -= sg->length;
++	}
++
++	return false;
++}
++
++static inline void mtk_aes_set_mode(struct mtk_aes_rec *aes,
++				    const struct mtk_aes_reqctx *rctx)
++{
++	/* Clear all but persistent flags and set request flags. */
++	aes->flags = (aes->flags & AES_FLAGS_BUSY) | rctx->mode;
++}
++
++static inline void mtk_aes_restore_sg(const struct mtk_aes_dma *dma)
++{
++	struct scatterlist *sg = dma->sg;
++	int nents = dma->nents;
++
++	if (!dma->remainder)
++		return;
++
++	while (--nents > 0 && sg)
++		sg = sg_next(sg);
++
++	if (!sg)
++		return;
++
++	sg->length += dma->remainder;
++}
++
++static inline int mtk_aes_complete(struct mtk_cryp *cryp,
++				   struct mtk_aes_rec *aes,
++				   int err)
++{
++	aes->flags &= ~AES_FLAGS_BUSY;
++	crypto_request_complete(aes->areq, err);
++	/* Handle new request */
++	tasklet_schedule(&aes->queue_task);
++	return err;
++}
++
++/*
++ * Write descriptors for processing. This will configure the engine, load
++ * the transform information and then start the packet processing.
++ */
++static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct mtk_ring *ring = cryp->ring[aes->id];
++	struct mtk_desc *cmd = NULL, *res = NULL;
++	struct scatterlist *ssg = aes->src.sg, *dsg = aes->dst.sg;
++	u32 slen = aes->src.sg_len, dlen = aes->dst.sg_len;
++	int nents;
++
++	/* Write command descriptors */
++	for (nents = 0; nents < slen; ++nents, ssg = sg_next(ssg)) {
++		cmd = ring->cmd_next;
++		cmd->hdr = MTK_DESC_BUF_LEN(ssg->length);
++		cmd->buf = mtk_w32(sg_dma_address(ssg));
++
++		if (nents == 0) {
++			cmd->hdr |= MTK_DESC_FIRST |
++				    MTK_DESC_CT_LEN(aes->ctx->ct_size);
++			cmd->ct = mtk_w32(aes->ctx->ct_dma);
++			cmd->ct_hdr = aes->ctx->ct_hdr;
++			cmd->tfm = mtk_w32(aes->ctx->tfm_dma);
++		}
++
++		/* Shift ring buffer and check boundary */
++		if (++ring->cmd_next == ring->cmd_base + MTK_DESC_NUM)
++			ring->cmd_next = ring->cmd_base;
++	}
++	/*
++	 * In place, the last piece is mapped with the room for the tag behind
++	 * the text, see mtk_aes_gcm_dma(). The engine must not read that.
++	 */
++	if (aes->tagsz && aes->src.sg == aes->dst.sg)
++		cmd->hdr -= MTK_DESC_BUF_LEN(aes->tagsz);
++	cmd->hdr |= MTK_DESC_LAST;
++
++	/* Prepare result descriptors */
++	for (nents = 0; nents < dlen; ++nents, dsg = sg_next(dsg)) {
++		res = ring->res_next;
++		res->hdr = MTK_DESC_BUF_LEN(dsg->length);
++		res->buf = mtk_w32(sg_dma_address(dsg));
++
++		if (nents == 0)
++			res->hdr |= MTK_DESC_FIRST;
++
++		/* Shift ring buffer and check boundary */
++		if (++ring->res_next == ring->res_base + MTK_DESC_NUM)
++			ring->res_next = ring->res_base;
++	}
++	res->hdr |= MTK_DESC_LAST;
++
++	/* Pointer to current result descriptor */
++	ring->res_prev = res;
++
++	/*
++	 * Make sure that all changes to the DMA ring are done before we
++	 * start engine.
++	 */
++	wmb();
++	/* Start DMA transfer */
++	mtk_aes_write(cryp, RDR_PREP_COUNT(aes->id), MTK_DESC_CNT(dlen));
++	mtk_aes_write(cryp, CDR_PREP_COUNT(aes->id), MTK_DESC_CNT(slen));
++
++	return -EINPROGRESS;
++}
++
++static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct mtk_aes_base_ctx *ctx = aes->ctx;
++
++	dma_unmap_single(cryp->dev, ctx->ct_dma, sizeof(ctx->info),
++			 DMA_TO_DEVICE);
++
++	if (aes->src.sg == aes->dst.sg) {
++		dma_unmap_sg(cryp->dev, aes->src.sg, aes->src.nents,
++			     DMA_BIDIRECTIONAL);
++
++		if (aes->src.sg != &aes->aligned_sg)
++			mtk_aes_restore_sg(&aes->src);
++	} else {
++		dma_unmap_sg(cryp->dev, aes->dst.sg, aes->dst.nents,
++			     DMA_FROM_DEVICE);
++
++		if (aes->dst.sg != &aes->aligned_sg)
++			mtk_aes_restore_sg(&aes->dst);
++
++		dma_unmap_sg(cryp->dev, aes->src.sg, aes->src.nents,
++			     DMA_TO_DEVICE);
++
++		if (aes->src.sg != &aes->aligned_sg)
++			mtk_aes_restore_sg(&aes->src);
++	}
++
++	if (aes->dst.sg == &aes->aligned_sg)
++		sg_copy_from_buffer(aes->real_dst, sg_nents(aes->real_dst),
++				    aes->buf, aes->total);
++}
++
++static int mtk_aes_map(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct mtk_aes_base_ctx *ctx = aes->ctx;
++	struct mtk_aes_info *info = &ctx->info;
++
++	ctx->ct_dma = dma_map_single(cryp->dev, info, sizeof(*info),
++				     DMA_TO_DEVICE);
++	if (unlikely(dma_mapping_error(cryp->dev, ctx->ct_dma)))
++		goto exit;
++
++	ctx->tfm_dma = ctx->ct_dma + sizeof(info->cmd);
++
++	if (aes->src.sg == aes->dst.sg) {
++		aes->src.sg_len = dma_map_sg(cryp->dev, aes->src.sg,
++					     aes->src.nents,
++					     DMA_BIDIRECTIONAL);
++		aes->dst.sg_len = aes->src.sg_len;
++		if (unlikely(!aes->src.sg_len))
++			goto sg_map_err;
++	} else {
++		aes->src.sg_len = dma_map_sg(cryp->dev, aes->src.sg,
++					     aes->src.nents, DMA_TO_DEVICE);
++		if (unlikely(!aes->src.sg_len))
++			goto sg_map_err;
++
++		aes->dst.sg_len = dma_map_sg(cryp->dev, aes->dst.sg,
++					     aes->dst.nents, DMA_FROM_DEVICE);
++		if (unlikely(!aes->dst.sg_len)) {
++			dma_unmap_sg(cryp->dev, aes->src.sg, aes->src.nents,
++				     DMA_TO_DEVICE);
++			goto sg_map_err;
++		}
++	}
++
++	return mtk_aes_xmit(cryp, aes);
++
++sg_map_err:
++	dma_unmap_single(cryp->dev, ctx->ct_dma, sizeof(*info), DMA_TO_DEVICE);
++exit:
++	return mtk_aes_complete(cryp, aes, -EINVAL);
++}
++
++/* Initialize transform information of CBC/ECB/CTR/OFB/CFB mode */
++static void mtk_aes_info_init(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
++			      size_t len)
++{
++	struct skcipher_request *req = skcipher_request_cast(aes->areq);
++	struct mtk_aes_base_ctx *ctx = aes->ctx;
++	struct mtk_aes_info *info = &ctx->info;
++	u32 cnt = 0;
++
++	ctx->ct_hdr = AES_CT_CTRL_HDR | mtk_w32(len);
++	info->cmd[cnt++] = AES_CMD0 | mtk_w32(len);
++	info->cmd[cnt++] = AES_CMD1;
++
++	info->tfm[0] = AES_TFM_SIZE(ctx->keylen) | ctx->keymode;
++	if (aes->flags & AES_FLAGS_ENCRYPT)
++		info->tfm[0] |= AES_TFM_BASIC_OUT;
++	else
++		info->tfm[0] |= AES_TFM_BASIC_IN;
++
++	switch (aes->flags & AES_FLAGS_CIPHER_MSK) {
++	case AES_FLAGS_CBC:
++		info->tfm[1] = AES_TFM_CBC;
++		break;
++	case AES_FLAGS_ECB:
++		info->tfm[1] = AES_TFM_ECB;
++		goto ecb;
++	case AES_FLAGS_CTR:
++		info->tfm[1] = AES_TFM_CTR_LOAD;
++		goto ctr;
++	case AES_FLAGS_OFB:
++		info->tfm[1] = AES_TFM_OFB;
++		break;
++	case AES_FLAGS_CFB128:
++		info->tfm[1] = AES_TFM_CFB128;
++		break;
++	default:
++		/* Should not happen... */
++		return;
++	}
++
++	mtk_state_copy(info->state + ctx->keylen, req->iv, AES_BLOCK_SIZE);
++ctr:
++	info->tfm[0] += AES_TFM_SIZE(SIZE_IN_WORDS(AES_BLOCK_SIZE));
++	info->tfm[1] |= AES_TFM_FULL_IV;
++	info->cmd[cnt++] = AES_CMD2;
++ecb:
++	ctx->ct_size = cnt;
++}
++
++static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
++		       struct scatterlist *src, struct scatterlist *dst,
++		       size_t len)
++{
++	size_t padlen = 0;
++	bool src_aligned, dst_aligned;
++
++	aes->total = len;
++	aes->tagsz = 0;
++	aes->src.sg = src;
++	aes->dst.sg = dst;
++	aes->real_dst = dst;
++
++	src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
++	if (src == dst)
++		dst_aligned = src_aligned;
++	else
++		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst);
++
++	if (!src_aligned || !dst_aligned) {
++		padlen = mtk_aes_padlen(len);
++
++		if (len + padlen > AES_BUF_SIZE)
++			return mtk_aes_complete(cryp, aes, -ENOMEM);
++
++		if (!src_aligned) {
++			sg_copy_to_buffer(src, sg_nents(src), aes->buf, len);
++			aes->src.sg = &aes->aligned_sg;
++			aes->src.nents = 1;
++			aes->src.remainder = 0;
++		}
++
++		if (!dst_aligned) {
++			aes->dst.sg = &aes->aligned_sg;
++			aes->dst.nents = 1;
++			aes->dst.remainder = 0;
++		}
++
++		sg_init_table(&aes->aligned_sg, 1);
++		sg_set_buf(&aes->aligned_sg, aes->buf, len + padlen);
++	}
++
++	mtk_aes_info_init(cryp, aes, len + padlen);
++
++	return mtk_aes_map(cryp, aes);
++}
++
++static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
++				struct crypto_async_request *new_areq)
++{
++	struct mtk_aes_rec *aes = cryp->aes[id];
++	struct crypto_async_request *areq, *backlog;
++	struct mtk_aes_base_ctx *ctx;
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&aes->lock, flags);
++	if (new_areq)
++		ret = crypto_enqueue_request(&aes->queue, new_areq);
++	if (aes->flags & AES_FLAGS_BUSY) {
++		spin_unlock_irqrestore(&aes->lock, flags);
++		return ret;
++	}
++	backlog = crypto_get_backlog(&aes->queue);
++	areq = crypto_dequeue_request(&aes->queue);
++	if (areq)
++		aes->flags |= AES_FLAGS_BUSY;
++	spin_unlock_irqrestore(&aes->lock, flags);
++
++	if (!areq)
++		return ret;
++
++	if (backlog)
++		crypto_request_complete(backlog, -EINPROGRESS);
++
++	ctx = crypto_tfm_ctx(areq->tfm);
++	/* Write key into state buffer */
++	memcpy(ctx->info.state, ctx->key, sizeof(ctx->key));
++
++	aes->areq = areq;
++	aes->ctx = ctx;
++
++	return ctx->start(cryp, aes);
++}
++
++/*
++ * A cipher hands back the IV for what would follow: the last block of
++ * ciphertext for CBC, the next counter for CTR.
++ */
++static void mtk_aes_iv_out(struct mtk_aes_rec *aes)
++{
++	struct skcipher_request *req = skcipher_request_cast(aes->areq);
++	struct mtk_aes_reqctx *rctx = skcipher_request_ctx(req);
++	u64 hi, lo, n;
++
++	switch (aes->flags & AES_FLAGS_CIPHER_MSK) {
++	case AES_FLAGS_CBC:
++		if (req->cryptlen < AES_BLOCK_SIZE)
++			break;
++		if (aes->flags & AES_FLAGS_ENCRYPT)
++			scatterwalk_map_and_copy(req->iv, req->dst,
++						 req->cryptlen - AES_BLOCK_SIZE,
++						 AES_BLOCK_SIZE, 0);
++		else
++			memcpy(req->iv, rctx->iv_out, AES_BLOCK_SIZE);
++		break;
++	case AES_FLAGS_CTR:
++		n = DIV_ROUND_UP(req->cryptlen, AES_BLOCK_SIZE);
++		hi = get_unaligned_be64(req->iv);
++		lo = get_unaligned_be64(req->iv + 8);
++		if (lo + n < lo)
++			hi++;
++		put_unaligned_be64(hi, req->iv);
++		put_unaligned_be64(lo + n, req->iv + 8);
++		break;
++	}
++}
++
++static int mtk_aes_transfer_complete(struct mtk_cryp *cryp,
++				     struct mtk_aes_rec *aes)
++{
++	if (!(aes->flags & AES_FLAGS_GCM))
++		mtk_aes_iv_out(aes);
++
++	return mtk_aes_complete(cryp, aes, 0);
++}
++
++static int mtk_aes_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct skcipher_request *req = skcipher_request_cast(aes->areq);
++	struct mtk_aes_reqctx *rctx = skcipher_request_ctx(req);
++
++	mtk_aes_set_mode(aes, rctx);
++	aes->resume = mtk_aes_transfer_complete;
++
++	return mtk_aes_dma(cryp, aes, req->src, req->dst, req->cryptlen);
++}
++
++static inline struct mtk_aes_ctr_ctx *
++mtk_aes_ctr_ctx_cast(struct mtk_aes_base_ctx *ctx)
++{
++	return container_of(ctx, struct mtk_aes_ctr_ctx, base);
++}
++
++static int mtk_aes_ctr_transfer(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct mtk_aes_base_ctx *ctx = aes->ctx;
++	struct mtk_aes_ctr_ctx *cctx = mtk_aes_ctr_ctx_cast(ctx);
++	struct skcipher_request *req = skcipher_request_cast(aes->areq);
++	struct scatterlist *src, *dst;
++	u32 start, end, ctr, blocks;
++	size_t datalen;
++	bool fragmented = false;
++
++	/* Check for transfer completion. */
++	cctx->offset += aes->total;
++	if (cctx->offset >= req->cryptlen)
++		return mtk_aes_transfer_complete(cryp, aes);
++
++	/* Compute data length. */
++	datalen = req->cryptlen - cctx->offset;
++	blocks = DIV_ROUND_UP(datalen, AES_BLOCK_SIZE);
++	ctr = be32_to_cpu(cctx->iv[3]);
++
++	/* Check 32bit counter overflow. */
++	start = ctr;
++	end = start + blocks - 1;
++	if (end < start) {
++		ctr = 0xffffffff;
++		datalen = AES_BLOCK_SIZE * -start;
++		fragmented = true;
++	}
++
++	/* Jump to offset. */
++	src = scatterwalk_ffwd(cctx->src, req->src, cctx->offset);
++	dst = ((req->src == req->dst) ? src :
++	       scatterwalk_ffwd(cctx->dst, req->dst, cctx->offset));
++
++	/* Write IVs into transform state buffer. */
++	mtk_state_copy(ctx->info.state + ctx->keylen, cctx->iv, AES_BLOCK_SIZE);
++
++	if (unlikely(fragmented)) {
++	/*
++	 * Increment the counter manually to cope with the hardware
++	 * counter overflow.
++	 */
++		cctx->iv[3] = cpu_to_be32(ctr);
++		crypto_inc((u8 *)cctx->iv, AES_BLOCK_SIZE);
++	}
++
++	return mtk_aes_dma(cryp, aes, src, dst, datalen);
++}
++
++static int mtk_aes_ctr_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct mtk_aes_ctr_ctx *cctx = mtk_aes_ctr_ctx_cast(aes->ctx);
++	struct skcipher_request *req = skcipher_request_cast(aes->areq);
++	struct mtk_aes_reqctx *rctx = skcipher_request_ctx(req);
++
++	mtk_aes_set_mode(aes, rctx);
++
++	memcpy(cctx->iv, req->iv, AES_BLOCK_SIZE);
++	cctx->offset = 0;
++	aes->total = 0;
++	aes->resume = mtk_aes_ctr_transfer;
++
++	return mtk_aes_ctr_transfer(cryp, aes);
++}
++
++/* Check and set the AES key to transform state buffer */
++static int mtk_aes_setkey(struct crypto_skcipher *tfm,
++			  const u8 *key, u32 keylen)
++{
++	struct mtk_aes_base_ctx *ctx = crypto_skcipher_ctx(tfm);
++
++	switch (keylen) {
++	case AES_KEYSIZE_128:
++		ctx->keymode = AES_TFM_128BITS;
++		break;
++	case AES_KEYSIZE_192:
++		ctx->keymode = AES_TFM_192BITS;
++		break;
++	case AES_KEYSIZE_256:
++		ctx->keymode = AES_TFM_256BITS;
++		break;
++
++	default:
++		return -EINVAL;
++	}
++
++	ctx->keylen = SIZE_IN_WORDS(keylen);
++	mtk_state_copy(ctx->key, key, keylen);
++
++	return 0;
++}
++
++static int mtk_aes_crypt(struct skcipher_request *req, u64 mode)
++{
++	struct crypto_skcipher *skcipher = crypto_skcipher_reqtfm(req);
++	struct mtk_aes_base_ctx *ctx = crypto_skcipher_ctx(skcipher);
++	struct mtk_aes_reqctx *rctx;
++	struct mtk_cryp *cryp;
++
++	cryp = mtk_aes_find_dev(ctx);
++	if (!cryp)
++		return -ENODEV;
++
++	rctx = skcipher_request_ctx(req);
++	rctx->mode = mode;
++
++	/* Decrypting in place overwrites the block that is the IV to return. */
++	if ((mode & AES_FLAGS_CBC) && !(mode & AES_FLAGS_ENCRYPT) &&
++	    req->cryptlen >= AES_BLOCK_SIZE)
++		scatterwalk_map_and_copy(rctx->iv_out, req->src,
++					 req->cryptlen - AES_BLOCK_SIZE,
++					 AES_BLOCK_SIZE, 0);
++
++	return mtk_aes_handle_queue(cryp, 0, &req->base);
++}
++
++static int mtk_aes_ecb_encrypt(struct skcipher_request *req)
++{
++	return mtk_aes_crypt(req, AES_FLAGS_ENCRYPT | AES_FLAGS_ECB);
++}
++
++static int mtk_aes_ecb_decrypt(struct skcipher_request *req)
++{
++	return mtk_aes_crypt(req, AES_FLAGS_ECB);
++}
++
++static int mtk_aes_cbc_encrypt(struct skcipher_request *req)
++{
++	return mtk_aes_crypt(req, AES_FLAGS_ENCRYPT | AES_FLAGS_CBC);
++}
++
++static int mtk_aes_cbc_decrypt(struct skcipher_request *req)
++{
++	return mtk_aes_crypt(req, AES_FLAGS_CBC);
++}
++
++static int mtk_aes_ctr_encrypt(struct skcipher_request *req)
++{
++	return mtk_aes_crypt(req, AES_FLAGS_ENCRYPT | AES_FLAGS_CTR);
++}
++
++static int mtk_aes_ctr_decrypt(struct skcipher_request *req)
++{
++	return mtk_aes_crypt(req, AES_FLAGS_CTR);
++}
++
++static int mtk_aes_init_tfm(struct crypto_skcipher *tfm)
++{
++	struct mtk_aes_ctx *ctx = crypto_skcipher_ctx(tfm);
++
++	crypto_skcipher_set_reqsize(tfm, sizeof(struct mtk_aes_reqctx));
++	ctx->base.start = mtk_aes_start;
++	return 0;
++}
++
++static int mtk_aes_ctr_init_tfm(struct crypto_skcipher *tfm)
++{
++	struct mtk_aes_ctx *ctx = crypto_skcipher_ctx(tfm);
++
++	crypto_skcipher_set_reqsize(tfm, sizeof(struct mtk_aes_reqctx));
++	ctx->base.start = mtk_aes_ctr_start;
++	return 0;
++}
++
++static struct skcipher_alg aes_algs[] = {
++{
++	.base.cra_name		= "cbc(aes)",
++	.base.cra_driver_name	= "cbc-aes-eip97",
++	.base.cra_priority	= 400,
++	.base.cra_flags		= CRYPTO_ALG_ASYNC,
++	.base.cra_blocksize	= AES_BLOCK_SIZE,
++	.base.cra_ctxsize	= sizeof(struct mtk_aes_ctx),
++	.base.cra_alignmask	= 0xf,
++	.base.cra_module	= THIS_MODULE,
++
++	.min_keysize		= AES_MIN_KEY_SIZE,
++	.max_keysize		= AES_MAX_KEY_SIZE,
++	.setkey			= mtk_aes_setkey,
++	.encrypt		= mtk_aes_cbc_encrypt,
++	.decrypt		= mtk_aes_cbc_decrypt,
++	.ivsize			= AES_BLOCK_SIZE,
++	.init			= mtk_aes_init_tfm,
++},
++{
++	.base.cra_name		= "ecb(aes)",
++	.base.cra_driver_name	= "ecb-aes-eip97",
++	.base.cra_priority	= 400,
++	.base.cra_flags		= CRYPTO_ALG_ASYNC,
++	.base.cra_blocksize	= AES_BLOCK_SIZE,
++	.base.cra_ctxsize	= sizeof(struct mtk_aes_ctx),
++	.base.cra_alignmask	= 0xf,
++	.base.cra_module	= THIS_MODULE,
++
++	.min_keysize		= AES_MIN_KEY_SIZE,
++	.max_keysize		= AES_MAX_KEY_SIZE,
++	.setkey			= mtk_aes_setkey,
++	.encrypt		= mtk_aes_ecb_encrypt,
++	.decrypt		= mtk_aes_ecb_decrypt,
++	.init			= mtk_aes_init_tfm,
++},
++{
++	.base.cra_name		= "ctr(aes)",
++	.base.cra_driver_name	= "ctr-aes-eip97",
++	.base.cra_priority	= 400,
++	.base.cra_flags		= CRYPTO_ALG_ASYNC,
++	.base.cra_blocksize	= 1,
++	.base.cra_ctxsize	= sizeof(struct mtk_aes_ctx),
++	.base.cra_alignmask	= 0xf,
++	.base.cra_module	= THIS_MODULE,
++
++	.min_keysize		= AES_MIN_KEY_SIZE,
++	.max_keysize		= AES_MAX_KEY_SIZE,
++	.ivsize			= AES_BLOCK_SIZE,
++	.setkey			= mtk_aes_setkey,
++	.encrypt		= mtk_aes_ctr_encrypt,
++	.decrypt		= mtk_aes_ctr_decrypt,
++	.init			= mtk_aes_ctr_init_tfm,
++},
++};
++
++static inline struct mtk_aes_gcm_ctx *
++mtk_aes_gcm_ctx_cast(struct mtk_aes_base_ctx *ctx)
++{
++	return container_of(ctx, struct mtk_aes_gcm_ctx, base);
++}
++
++/*
++ * Engine will verify and compare tag automatically, so we just need
++ * to check returned status which stored in the result descriptor.
++ */
++static int mtk_aes_gcm_tag_verify(struct mtk_cryp *cryp,
++				  struct mtk_aes_rec *aes)
++{
++	u32 status = cryp->ring[aes->id]->res_prev->ct;
++
++	return mtk_aes_complete(cryp, aes, (status & AES_AUTH_TAG_ERR) ?
++				-EBADMSG : 0);
++}
++
++/* Initialize transform information of GCM mode */
++static void mtk_aes_gcm_info_init(struct mtk_cryp *cryp,
++				  struct mtk_aes_rec *aes,
++				  size_t len)
++{
++	struct aead_request *req = aead_request_cast(aes->areq);
++	struct mtk_aes_base_ctx *ctx = aes->ctx;
++	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(ctx);
++	struct mtk_aes_info *info = &ctx->info;
++	u32 ivsize = crypto_aead_ivsize(crypto_aead_reqtfm(req));
++	u32 cnt = 0;
++
++	ctx->ct_hdr = AES_CT_CTRL_HDR | mtk_w32(len);
++
++	info->cmd[cnt++] = AES_GCM_CMD0 | mtk_w32(req->assoclen);
++	info->cmd[cnt++] = AES_GCM_CMD1 | mtk_w32(req->assoclen);
++	info->cmd[cnt++] = AES_GCM_CMD2;
++	info->cmd[cnt++] = AES_GCM_CMD3 | mtk_w32(gctx->textlen);
++
++	if (aes->flags & AES_FLAGS_ENCRYPT) {
++		info->cmd[cnt++] = AES_GCM_CMD4 | mtk_w32(gctx->authsize);
++		info->tfm[0] = AES_TFM_GCM_OUT;
++	} else {
++		info->cmd[cnt++] = AES_GCM_CMD5 | mtk_w32(gctx->authsize);
++		info->cmd[cnt++] = AES_GCM_CMD6 | mtk_w32(gctx->authsize);
++		info->tfm[0] = AES_TFM_GCM_IN;
++	}
++	ctx->ct_size = cnt;
++
++	info->tfm[0] |= AES_TFM_GHASH_DIGEST | AES_TFM_GHASH | AES_TFM_SIZE(
++			ctx->keylen + SIZE_IN_WORDS(AES_BLOCK_SIZE + ivsize)) |
++			ctx->keymode;
++	info->tfm[1] = AES_TFM_CTR_INIT | AES_TFM_IV_CTR_MODE | AES_TFM_3IV |
++		       AES_TFM_ENC_HASH;
++
++	mtk_state_copy(info->state + ctx->keylen + SIZE_IN_WORDS(AES_BLOCK_SIZE),
++		       req->iv, ivsize);
++}
++
++static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
++			   struct scatterlist *src, struct scatterlist *dst,
++			   size_t len)
++{
++	bool src_aligned, dst_aligned;
++
++	aes->src.sg = src;
++	aes->dst.sg = dst;
++	aes->real_dst = dst;
++
++	src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
++	if (src == dst)
++		dst_aligned = src_aligned;
++	else
++		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst);
++
++	/*
++	 * When it encrypts, the engine writes the tag behind the text. The
++	 * destination has to be mapped as far as that, or the tag does not
++	 * get past the cache of a CPU whose DMA is not coherent. So the last
++	 * piece grows by the tag if it has the room, and the request goes
++	 * through the bounce buffer if it has not.
++	 */
++	aes->tagsz = 0;
++	if ((aes->flags & AES_FLAGS_ENCRYPT) && dst_aligned) {
++		struct mtk_aes_dma *dma = src == dst ? &aes->src : &aes->dst;
++		u32 tagsz = aes->total - len;
++
++		if (dma->remainder >= tagsz) {
++			struct scatterlist *last = dst;
++			int i;
++
++			for (i = 1; i < dma->nents; i++)
++				last = sg_next(last);
++			last->length += tagsz;
++			dma->remainder -= tagsz;
++			aes->tagsz = tagsz;
++		} else {
++			mtk_aes_restore_sg(dma);
++			if (src == dst)
++				src_aligned = false;
++			dst_aligned = false;
++		}
++	}
++
++	if (!src_aligned || !dst_aligned) {
++		if (aes->total > AES_BUF_SIZE)
++			return mtk_aes_complete(cryp, aes, -ENOMEM);
++
++		if (!src_aligned) {
++			sg_copy_to_buffer(src, sg_nents(src), aes->buf, len);
++			aes->src.sg = &aes->aligned_sg;
++			aes->src.nents = 1;
++			aes->src.remainder = 0;
++		}
++
++		if (!dst_aligned) {
++			aes->dst.sg = &aes->aligned_sg;
++			aes->dst.nents = 1;
++			aes->dst.remainder = 0;
++		}
++
++		sg_init_table(&aes->aligned_sg, 1);
++		sg_set_buf(&aes->aligned_sg, aes->buf, aes->total);
++	}
++
++	mtk_aes_gcm_info_init(cryp, aes, len);
++
++	return mtk_aes_map(cryp, aes);
++}
++
++/* Todo: GMAC */
++static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++{
++	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(aes->ctx);
++	struct aead_request *req = aead_request_cast(aes->areq);
++	struct mtk_aes_reqctx *rctx = aead_request_ctx(req);
++	u32 len = req->assoclen + req->cryptlen;
++
++	mtk_aes_set_mode(aes, rctx);
++
++	if (aes->flags & AES_FLAGS_ENCRYPT) {
++		aes->resume = mtk_aes_transfer_complete;
++		/* The engine appends the tag to what it writes. */
++		aes->total = len + gctx->authsize;
++	} else {
++		aes->resume = mtk_aes_gcm_tag_verify;
++		aes->total = len;
++	}
++
++	return mtk_aes_gcm_dma(cryp, aes, req->src, req->dst, len);
++}
++
++static int mtk_aes_gcm_crypt(struct aead_request *req, u64 mode)
++{
++	struct mtk_aes_base_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
++	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(ctx);
++	struct mtk_aes_reqctx *rctx = aead_request_ctx(req);
++	struct mtk_cryp *cryp;
++	bool enc = !!(mode & AES_FLAGS_ENCRYPT);
++
++	cryp = mtk_aes_find_dev(ctx);
++	if (!cryp)
++		return -ENODEV;
++
++	/* Compute text length. */
++	gctx->textlen = req->cryptlen - (enc ? 0 : gctx->authsize);
++
++	/* Empty messages are not supported yet */
++	if (!gctx->textlen && !req->assoclen)
++		return -EINVAL;
++
++	rctx->mode = AES_FLAGS_GCM | mode;
++
++	return mtk_aes_handle_queue(cryp, 0, &req->base);
++}
++
++/*
++ * Because of the hardware limitation, we need to pre-calculate key(H)
++ * for the GHASH operation. The result of the encryption operation
++ * need to be stored in the transform state buffer.
++ */
++static int mtk_aes_gcm_setkey(struct crypto_aead *aead, const u8 *key,
++			      u32 keylen)
++{
++	struct mtk_aes_base_ctx *ctx = crypto_aead_ctx(aead);
++	union {
++		u32 x32[SIZE_IN_WORDS(AES_BLOCK_SIZE)];
++		u8 x8[AES_BLOCK_SIZE];
++	} hash = {};
++	struct crypto_aes_ctx aes_ctx;
++	int err;
++	int i;
++
++	switch (keylen) {
++	case AES_KEYSIZE_128:
++		ctx->keymode = AES_TFM_128BITS;
++		break;
++	case AES_KEYSIZE_192:
++		ctx->keymode = AES_TFM_192BITS;
++		break;
++	case AES_KEYSIZE_256:
++		ctx->keymode = AES_TFM_256BITS;
++		break;
++
++	default:
++		return -EINVAL;
++	}
++
++	ctx->keylen = SIZE_IN_WORDS(keylen);
++
++	err = aes_expandkey(&aes_ctx, key, keylen);
++	if (err)
++		return err;
++
++	aes_encrypt(&aes_ctx, hash.x8, hash.x8);
++	memzero_explicit(&aes_ctx, sizeof(aes_ctx));
++
++	mtk_state_copy(ctx->key, key, keylen);
++
++	/* The hash key is a big-endian number to the engine, unlike the rest. */
++	for (i = 0; i < SIZE_IN_WORDS(AES_BLOCK_SIZE); i++)
++		ctx->key[ctx->keylen + i] = get_unaligned_be32(hash.x8 + 4 * i);
++
++	return 0;
++}
++
++static int mtk_aes_gcm_setauthsize(struct crypto_aead *aead,
++				   u32 authsize)
++{
++	struct mtk_aes_base_ctx *ctx = crypto_aead_ctx(aead);
++	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(ctx);
++
++	/* Same as crypto_gcm_authsize() from crypto/gcm.c */
++	switch (authsize) {
++	case 8:
++	case 12:
++	case 16:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	gctx->authsize = authsize;
++	return 0;
++}
++
++static int mtk_aes_gcm_encrypt(struct aead_request *req)
++{
++	return mtk_aes_gcm_crypt(req, AES_FLAGS_ENCRYPT);
++}
++
++static int mtk_aes_gcm_decrypt(struct aead_request *req)
++{
++	return mtk_aes_gcm_crypt(req, 0);
++}
++
++static int mtk_aes_gcm_init(struct crypto_aead *aead)
++{
++	struct mtk_aes_gcm_ctx *ctx = crypto_aead_ctx(aead);
++
++	crypto_aead_set_reqsize(aead, sizeof(struct mtk_aes_reqctx));
++	ctx->base.start = mtk_aes_gcm_start;
++	return 0;
++}
++
++static struct aead_alg aes_gcm_alg = {
++	.setkey		= mtk_aes_gcm_setkey,
++	.setauthsize	= mtk_aes_gcm_setauthsize,
++	.encrypt	= mtk_aes_gcm_encrypt,
++	.decrypt	= mtk_aes_gcm_decrypt,
++	.init		= mtk_aes_gcm_init,
++	.ivsize		= GCM_AES_IV_SIZE,
++	.maxauthsize	= AES_BLOCK_SIZE,
++
++	.base = {
++		.cra_name		= "gcm(aes)",
++		.cra_driver_name	= "gcm-aes-eip97",
++		.cra_priority		= 400,
++		.cra_flags		= CRYPTO_ALG_ASYNC,
++		.cra_blocksize		= 1,
++		.cra_ctxsize		= sizeof(struct mtk_aes_gcm_ctx),
++		.cra_alignmask		= 0xf,
++		.cra_module		= THIS_MODULE,
++	},
++};
++
++static void mtk_aes_queue_task(unsigned long data)
++{
++	struct mtk_aes_rec *aes = (struct mtk_aes_rec *)data;
++
++	mtk_aes_handle_queue(aes->cryp, aes->id, NULL);
++}
++
++static void mtk_aes_done_task(unsigned long data)
++{
++	struct mtk_aes_rec *aes = (struct mtk_aes_rec *)data;
++	struct mtk_cryp *cryp = aes->cryp;
++
++	mtk_aes_unmap(cryp, aes);
++	aes->resume(cryp, aes);
++}
++
++static irqreturn_t mtk_aes_irq(int irq, void *dev_id)
++{
++	struct mtk_aes_rec *aes  = (struct mtk_aes_rec *)dev_id;
++	struct mtk_cryp *cryp = aes->cryp;
++	u32 val = mtk_aes_read(cryp, RDR_STAT(aes->id));
++
++	mtk_aes_write(cryp, RDR_STAT(aes->id), val);
++
++	if (likely(AES_FLAGS_BUSY & aes->flags)) {
++		mtk_aes_write(cryp, RDR_PROC_COUNT(aes->id), MTK_CNT_RST);
++		mtk_aes_write(cryp, RDR_THRESH(aes->id),
++			      MTK_RDR_PROC_THRESH | MTK_RDR_PROC_MODE);
++
++		tasklet_schedule(&aes->done_task);
++	} else {
++		dev_warn(cryp->dev, "AES interrupt when no active requests.\n");
++	}
++	return IRQ_HANDLED;
++}
++
++/*
++ * The purpose of creating encryption and decryption records is
++ * to process outbound/inbound data in parallel, it can improve
++ * performance in most use cases, such as IPSec VPN, especially
++ * under heavy network traffic.
++ */
++static int mtk_aes_record_init(struct mtk_cryp *cryp)
++{
++	struct mtk_aes_rec **aes = cryp->aes;
++	int i, err = -ENOMEM;
++
++	for (i = 0; i < MTK_REC_NUM; i++) {
++		aes[i] = kzalloc(sizeof(**aes), GFP_KERNEL);
++		if (!aes[i])
++			goto err_cleanup;
++
++		aes[i]->buf = (void *)__get_free_pages(GFP_KERNEL,
++						AES_BUF_ORDER);
++		if (!aes[i]->buf)
++			goto err_cleanup;
++
++		aes[i]->cryp = cryp;
++
++		spin_lock_init(&aes[i]->lock);
++		crypto_init_queue(&aes[i]->queue, AES_QUEUE_SIZE);
++
++		tasklet_init(&aes[i]->queue_task, mtk_aes_queue_task,
++			     (unsigned long)aes[i]);
++		tasklet_init(&aes[i]->done_task, mtk_aes_done_task,
++			     (unsigned long)aes[i]);
++	}
++
++	aes[0]->id = MTK_RING_AES;
++
++	return 0;
++
++err_cleanup:
++	for (; i--; ) {
++		free_page((unsigned long)aes[i]->buf);
++		kfree(aes[i]);
++	}
++
++	return err;
++}
++
++static void mtk_aes_record_free(struct mtk_cryp *cryp)
++{
++	int i;
++
++	for (i = 0; i < MTK_REC_NUM; i++) {
++		tasklet_kill(&cryp->aes[i]->done_task);
++		tasklet_kill(&cryp->aes[i]->queue_task);
++
++		free_page((unsigned long)cryp->aes[i]->buf);
++		kfree(cryp->aes[i]);
++	}
++}
++
++static void mtk_aes_unregister_algs(void)
++{
++	int i;
++
++	crypto_unregister_aead(&aes_gcm_alg);
++
++	for (i = 0; i < ARRAY_SIZE(aes_algs); i++)
++		crypto_unregister_skcipher(&aes_algs[i]);
++}
++
++static int mtk_aes_register_algs(void)
++{
++	int err, i;
++
++	for (i = 0; i < ARRAY_SIZE(aes_algs); i++) {
++		err = crypto_register_skcipher(&aes_algs[i]);
++		if (err)
++			goto err_aes_algs;
++	}
++
++	err = crypto_register_aead(&aes_gcm_alg);
++	if (err)
++		goto err_aes_algs;
++
++	return 0;
++
++err_aes_algs:
++	for (; i--; )
++		crypto_unregister_skcipher(&aes_algs[i]);
++
++	return err;
++}
++
++int mtk_cipher_alg_register(struct mtk_cryp *cryp)
++{
++	int ret;
++
++	INIT_LIST_HEAD(&cryp->aes_list);
++
++	/* Initialize two cipher records */
++	ret = mtk_aes_record_init(cryp);
++	if (ret)
++		goto err_record;
++
++	ret = devm_request_irq(cryp->dev, cryp->irq[MTK_RING_AES], mtk_aes_irq,
++			       0, "eip97-aes", cryp->aes[0]);
++	if (ret) {
++		dev_err(cryp->dev, "unable to request AES irq.\n");
++		goto err_res;
++	}
++
++	/* The result ring of AES raises the line of its own controller */
++	mtk_aes_write(cryp, AIC_ENABLE_SET(MTK_RING_AES), MTK_IRQ_RDR0);
++
++	spin_lock(&mtk_aes.lock);
++	list_add_tail(&cryp->aes_list, &mtk_aes.dev_list);
++	spin_unlock(&mtk_aes.lock);
++
++	ret = mtk_aes_register_algs();
++	if (ret)
++		goto err_algs;
++
++	return 0;
++
++err_algs:
++	spin_lock(&mtk_aes.lock);
++	list_del(&cryp->aes_list);
++	spin_unlock(&mtk_aes.lock);
++err_res:
++	mtk_aes_record_free(cryp);
++err_record:
++
++	dev_err(cryp->dev, "AES initialization failed.\n");
++	return ret;
++}
++
++void mtk_cipher_alg_release(struct mtk_cryp *cryp)
++{
++	spin_lock(&mtk_aes.lock);
++	list_del(&cryp->aes_list);
++	spin_unlock(&mtk_aes.lock);
++
++	mtk_aes_unregister_algs();
++	mtk_aes_record_free(cryp);
++}
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+new file mode 100644
+index 000000000000..ccf705117e40
+--- /dev/null
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -0,0 +1,570 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Driver for the EIP97 cryptographic accelerator of the Intel xRX500 SoCs.
++ *
++ * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ */
++
++#include <linux/clk.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include "eip97-platform.h"
++
++#define MTK_BURST_SIZE_MSK		GENMASK(7, 4)
++#define MTK_BURST_SIZE(x)		((x) << 4)
++#define MTK_DESC_SIZE(x)		((x) << 0)
++#define MTK_DESC_OFFSET(x)		((x) << 16)
++#define MTK_DESC_FETCH_SIZE(x)		((x) << 0)
++#define MTK_DESC_FETCH_THRESH(x)	((x) << 16)
++#define MTK_DESC_OVL_IRQ_EN		BIT(25)
++#define MTK_DESC_ATP_PRESENT		BIT(30)
++
++#define MTK_DFSE_IDLE			GENMASK(3, 0)
++#define MTK_DFSE_THR_CTRL_EN		BIT(30)
++#define MTK_DFSE_THR_CTRL_RESET		BIT(31)
++#define MTK_DFSE_RING_ID(x)		(((x) >> 12) & GENMASK(3, 0))
++#define MTK_DFSE_MIN_DATA(x)		((x) << 0)
++#define MTK_DFSE_MAX_DATA(x)		((x) << 8)
++#define MTK_DFE_MIN_CTRL(x)		((x) << 16)
++#define MTK_DFE_MAX_CTRL(x)		((x) << 24)
++
++#define MTK_IN_BUF_MIN_THRESH(x)	((x) << 8)
++#define MTK_IN_BUF_MAX_THRESH(x)	((x) << 12)
++#define MTK_OUT_BUF_MIN_THRESH(x)	((x) << 0)
++#define MTK_OUT_BUF_MAX_THRESH(x)	((x) << 4)
++#define MTK_IN_TBUF_SIZE(x)		(((x) >> 4) & GENMASK(3, 0))
++#define MTK_IN_DBUF_SIZE(x)		(((x) >> 8) & GENMASK(3, 0))
++#define MTK_OUT_DBUF_SIZE(x)		(((x) >> 16) & GENMASK(3, 0))
++#define MTK_CMD_FIFO_SIZE(x)		(((x) >> 8) & GENMASK(3, 0))
++#define MTK_RES_FIFO_SIZE(x)		(((x) >> 12) & GENMASK(3, 0))
++
++#define MTK_PE_TK_LOC_AVL		BIT(2)
++#define MTK_PE_PROC_HELD		BIT(14)
++#define MTK_PE_TK_TIMEOUT_EN		BIT(22)
++#define MTK_PE_INPUT_DMA_ERR		BIT(0)
++#define MTK_PE_OUTPUT_DMA_ERR		BIT(1)
++#define MTK_PE_PKT_PORC_ERR		BIT(2)
++#define MTK_PE_PKT_TIMEOUT		BIT(3)
++#define MTK_PE_FATAL_ERR		BIT(14)
++#define MTK_PE_INPUT_DMA_ERR_EN		BIT(16)
++#define MTK_PE_OUTPUT_DMA_ERR_EN	BIT(17)
++#define MTK_PE_PKT_PORC_ERR_EN		BIT(18)
++#define MTK_PE_PKT_TIMEOUT_EN		BIT(19)
++#define MTK_PE_FATAL_ERR_EN		BIT(30)
++#define MTK_PE_INT_OUT_EN		BIT(31)
++
++#define MTK_HIA_SIGNATURE		((u16)0x35ca)
++#define MTK_HIA_DATA_WIDTH(x)		(((x) >> 25) & GENMASK(1, 0))
++#define MTK_HIA_DMA_LENGTH(x)		(((x) >> 20) & GENMASK(4, 0))
++#define MTK_CDR_STAT_CLR		GENMASK(4, 0)
++#define MTK_RDR_STAT_CLR		GENMASK(7, 0)
++
++#define MTK_AIC_INT_MSK			GENMASK(5, 0)
++#define MTK_AIC_VER_MSK			(GENMASK(15, 0) | GENMASK(27, 20))
++#define MTK_AIC_VER11			0x011036c9
++#define MTK_AIC_VER12			0x012036c9
++#define MTK_AIC_G_CLR			GENMASK(30, 20)
++
++/**
++ * EIP97 is an integrated security subsystem to accelerate cryptographic
++ * functions and protocols to offload the host processor.
++ * Some important hardware modules are briefly introduced below:
++ *
++ * Host Interface Adapter(HIA) - the main interface between the host
++ * system and the hardware subsystem. It is responsible for attaching
++ * processing engine to the specific host bus interface and provides a
++ * standardized software view for off loading tasks to the engine.
++ *
++ * Command Descriptor Ring Manager(CDR Manager) - keeps track of how many
++ * CD the host has prepared in the CDR. It monitors the fill level of its
++ * CD-FIFO and if there's sufficient space for the next block of descriptors,
++ * then it fires off a DMA request to fetch a block of CDs.
++ *
++ * Data fetch engine(DFE) - It is responsible for parsing the CD and
++ * setting up the required control and packet data DMA transfers from
++ * system memory to the processing engine.
++ *
++ * Result Descriptor Ring Manager(RDR Manager) - same as CDR Manager,
++ * but target is result descriptors, Moreover, it also handles the RD
++ * updates under control of the DSE. For each packet data segment
++ * processed, the DSE triggers the RDR Manager to write the updated RD.
++ * If triggered to update, the RDR Manager sets up a DMA operation to
++ * copy the RD from the DSE to the correct location in the RDR.
++ *
++ * Data Store Engine(DSE) - It is responsible for parsing the prepared RD
++ * and setting up the required control and packet data DMA transfers from
++ * the processing engine to system memory.
++ *
++ * Advanced Interrupt Controllers(AICs) - receive interrupt request signals
++ * from various sources and combine them into one interrupt output.
++ * The AICs are used by:
++ * - One for the HIA global and processing engine interrupts.
++ * - The others for the descriptor ring interrupts.
++ */
++
++/* Cryptographic engine capabilities */
++struct mtk_sys_cap {
++	/* host interface adapter */
++	u32 hia_ver;
++	u32 hia_opt;
++	/* packet engine */
++	u32 pkt_eng_opt;
++	/* global hardware */
++	u32 hw_opt;
++};
++
++static void mtk_desc_ring_link(struct mtk_cryp *cryp, u32 mask)
++{
++	/* Assign rings to DFE/DSE thread and enable it */
++	writel(MTK_DFSE_THR_CTRL_EN | mask, cryp->base + DFE_THR_CTRL);
++	writel(MTK_DFSE_THR_CTRL_EN | mask, cryp->base + DSE_THR_CTRL);
++}
++
++static void mtk_dfe_dse_buf_setup(struct mtk_cryp *cryp,
++				  struct mtk_sys_cap *cap)
++{
++	u32 width = MTK_HIA_DATA_WIDTH(cap->hia_opt) + 2;
++	u32 len = MTK_HIA_DMA_LENGTH(cap->hia_opt) - 1;
++	u32 ipbuf = min((u32)MTK_IN_DBUF_SIZE(cap->hw_opt) + width, len);
++	u32 opbuf = min((u32)MTK_OUT_DBUF_SIZE(cap->hw_opt) + width, len);
++	u32 itbuf = min((u32)MTK_IN_TBUF_SIZE(cap->hw_opt) + width, len);
++
++	writel(MTK_DFSE_MIN_DATA(ipbuf - 1) |
++	       MTK_DFSE_MAX_DATA(ipbuf) |
++	       MTK_DFE_MIN_CTRL(itbuf - 1) |
++	       MTK_DFE_MAX_CTRL(itbuf),
++	       cryp->base + DFE_CFG);
++
++	writel(MTK_DFSE_MIN_DATA(opbuf - 1) |
++	       MTK_DFSE_MAX_DATA(opbuf),
++	       cryp->base + DSE_CFG);
++
++	writel(MTK_IN_BUF_MIN_THRESH(ipbuf - 1) |
++	       MTK_IN_BUF_MAX_THRESH(ipbuf),
++	       cryp->base + PE_IN_DBUF_THRESH);
++
++	writel(MTK_IN_BUF_MIN_THRESH(itbuf - 1) |
++	       MTK_IN_BUF_MAX_THRESH(itbuf),
++	       cryp->base + PE_IN_TBUF_THRESH);
++
++	writel(MTK_OUT_BUF_MIN_THRESH(opbuf - 1) |
++	       MTK_OUT_BUF_MAX_THRESH(opbuf),
++	       cryp->base + PE_OUT_DBUF_THRESH);
++
++	writel(0, cryp->base + PE_OUT_TBUF_THRESH);
++	writel(0, cryp->base + PE_OUT_BUF_CTRL);
++}
++
++static int mtk_dfe_dse_state_check(struct mtk_cryp *cryp)
++{
++	int ret = -EINVAL;
++	u32 val;
++
++	/* Check for completion of all DMA transfers */
++	val = readl(cryp->base + DFE_THR_STAT);
++	if (MTK_DFSE_RING_ID(val) == MTK_DFSE_IDLE) {
++		val = readl(cryp->base + DSE_THR_STAT);
++		if (MTK_DFSE_RING_ID(val) == MTK_DFSE_IDLE)
++			ret = 0;
++	}
++
++	if (!ret) {
++		/* Take DFE/DSE thread out of reset */
++		writel(0, cryp->base + DFE_THR_CTRL);
++		writel(0, cryp->base + DSE_THR_CTRL);
++	} else {
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
++static int mtk_dfe_dse_reset(struct mtk_cryp *cryp)
++{
++	/* Reset DSE/DFE and correct system priorities for all rings. */
++	writel(MTK_DFSE_THR_CTRL_RESET, cryp->base + DFE_THR_CTRL);
++	writel(0, cryp->base + DFE_PRIO_0);
++	writel(0, cryp->base + DFE_PRIO_1);
++	writel(0, cryp->base + DFE_PRIO_2);
++	writel(0, cryp->base + DFE_PRIO_3);
++
++	writel(MTK_DFSE_THR_CTRL_RESET, cryp->base + DSE_THR_CTRL);
++	writel(0, cryp->base + DSE_PRIO_0);
++	writel(0, cryp->base + DSE_PRIO_1);
++	writel(0, cryp->base + DSE_PRIO_2);
++	writel(0, cryp->base + DSE_PRIO_3);
++
++	return mtk_dfe_dse_state_check(cryp);
++}
++
++static void mtk_cmd_desc_ring_setup(struct mtk_cryp *cryp,
++				    int i, struct mtk_sys_cap *cap)
++{
++	/* Full descriptor that fits FIFO minus one */
++	u32 count =
++		((1 << MTK_CMD_FIFO_SIZE(cap->hia_opt)) / MTK_DESC_SZ) - 1;
++
++	/* Temporarily disable external triggering */
++	writel(0, cryp->base + CDR_CFG(i));
++
++	/* Clear CDR count */
++	writel(MTK_CNT_RST, cryp->base + CDR_PREP_COUNT(i));
++	writel(MTK_CNT_RST, cryp->base + CDR_PROC_COUNT(i));
++
++	writel(0, cryp->base + CDR_PREP_PNTR(i));
++	writel(0, cryp->base + CDR_PROC_PNTR(i));
++	writel(MTK_DMA_SWAP_DATA, cryp->base + CDR_DMA_CFG(i));
++
++	/* Configure CDR host address space */
++	writel(0, cryp->base + CDR_BASE_ADDR_HI(i));
++	writel(cryp->ring[i]->cmd_dma, cryp->base + CDR_BASE_ADDR_LO(i));
++
++	writel(MTK_DESC_RING_SZ, cryp->base + CDR_RING_SIZE(i));
++
++	/* Clear and disable all CDR interrupts */
++	writel(MTK_CDR_STAT_CLR, cryp->base + CDR_STAT(i));
++
++	/*
++	 * Set command descriptor offset and enable additional
++	 * token present in descriptor.
++	 */
++	writel(MTK_DESC_SIZE(MTK_DESC_SZ) |
++		   MTK_DESC_OFFSET(MTK_DESC_OFF) |
++	       MTK_DESC_ATP_PRESENT,
++	       cryp->base + CDR_DESC_SIZE(i));
++
++	writel(MTK_DESC_FETCH_SIZE(count * MTK_DESC_OFF) |
++		   MTK_DESC_FETCH_THRESH(count * MTK_DESC_SZ),
++		   cryp->base + CDR_CFG(i));
++}
++
++static void mtk_res_desc_ring_setup(struct mtk_cryp *cryp,
++				    int i, struct mtk_sys_cap *cap)
++{
++	u32 rndup = 2;
++	u32 count = ((1 << MTK_RES_FIFO_SIZE(cap->hia_opt)) / rndup) - 1;
++
++	/* Temporarily disable external triggering */
++	writel(0, cryp->base + RDR_CFG(i));
++
++	/* Clear RDR count */
++	writel(MTK_CNT_RST, cryp->base + RDR_PREP_COUNT(i));
++	writel(MTK_CNT_RST, cryp->base + RDR_PROC_COUNT(i));
++
++	writel(0, cryp->base + RDR_PREP_PNTR(i));
++	writel(0, cryp->base + RDR_PROC_PNTR(i));
++	writel(MTK_DMA_SWAP_DATA, cryp->base + RDR_DMA_CFG(i));
++
++	/* Configure RDR host address space */
++	writel(0, cryp->base + RDR_BASE_ADDR_HI(i));
++	writel(cryp->ring[i]->res_dma, cryp->base + RDR_BASE_ADDR_LO(i));
++
++	writel(MTK_DESC_RING_SZ, cryp->base + RDR_RING_SIZE(i));
++	writel(MTK_RDR_STAT_CLR, cryp->base + RDR_STAT(i));
++
++	/*
++	 * RDR manager generates update interrupts on a per-completed-packet,
++	 * and the rd_proc_thresh_irq interrupt is fired when proc_pkt_count
++	 * for the RDR exceeds the number of packets.
++	 */
++	writel(MTK_RDR_PROC_THRESH | MTK_RDR_PROC_MODE,
++	       cryp->base + RDR_THRESH(i));
++
++	/*
++	 * Configure a threshold and time-out value for the processed
++	 * result descriptors (or complete packets) that are written to
++	 * the RDR.
++	 */
++	writel(MTK_DESC_SIZE(MTK_DESC_SZ) | MTK_DESC_OFFSET(MTK_DESC_OFF),
++	       cryp->base + RDR_DESC_SIZE(i));
++
++	/*
++	 * Configure HIA fetch size and fetch threshold that are used to
++	 * fetch blocks of multiple descriptors.
++	 */
++	writel(MTK_DESC_FETCH_SIZE(count * MTK_DESC_OFF) |
++	       MTK_DESC_FETCH_THRESH(count * rndup) |
++	       MTK_DESC_OVL_IRQ_EN,
++		   cryp->base + RDR_CFG(i));
++}
++
++static int mtk_packet_engine_setup(struct mtk_cryp *cryp)
++{
++	struct mtk_sys_cap cap;
++	int i, err;
++
++	cap.hia_ver = readl(cryp->base + HIA_VERSION);
++	cap.hia_opt = readl(cryp->base + HIA_OPTIONS);
++	cap.hw_opt = readl(cryp->base + EIP97_OPTIONS);
++
++	if (!(((u16)cap.hia_ver) == MTK_HIA_SIGNATURE))
++		return -EINVAL;
++
++	/* Configure endianness conversion method for master (DMA) interface */
++	writel(0, cryp->base + EIP97_MST_CTRL);
++
++	/* The burst size in HIA_MST_CTRL stays as the engine comes up with. */
++
++	err = mtk_dfe_dse_reset(cryp);
++	if (err) {
++		dev_err(cryp->dev, "Failed to reset DFE and DSE.\n");
++		return err;
++	}
++
++	mtk_dfe_dse_buf_setup(cryp, &cap);
++
++	/* Enable the 4 rings for the packet engines. */
++	mtk_desc_ring_link(cryp, GENMASK(MTK_RING_MAX - 1, 0));
++
++	for (i = 0; i < MTK_RING_MAX; i++) {
++		mtk_cmd_desc_ring_setup(cryp, i, &cap);
++		mtk_res_desc_ring_setup(cryp, i, &cap);
++	}
++
++	writel(MTK_PE_TK_LOC_AVL | MTK_PE_PROC_HELD | MTK_PE_TK_TIMEOUT_EN,
++	       cryp->base + PE_TOKEN_CTRL_STAT);
++
++	/* Clear all pending interrupts */
++	writel(MTK_AIC_G_CLR, cryp->base + AIC_G_ACK);
++	writel(MTK_PE_INPUT_DMA_ERR | MTK_PE_OUTPUT_DMA_ERR |
++	       MTK_PE_PKT_PORC_ERR | MTK_PE_PKT_TIMEOUT |
++	       MTK_PE_FATAL_ERR | MTK_PE_INPUT_DMA_ERR_EN |
++	       MTK_PE_OUTPUT_DMA_ERR_EN | MTK_PE_PKT_PORC_ERR_EN |
++	       MTK_PE_PKT_TIMEOUT_EN | MTK_PE_FATAL_ERR_EN |
++	       MTK_PE_INT_OUT_EN,
++	       cryp->base + PE_INTERRUPT_CTRL_STAT);
++
++	return 0;
++}
++
++static int mtk_aic_cap_check(struct mtk_cryp *cryp, int hw)
++{
++	u32 val;
++
++	if (hw == MTK_RING_MAX)
++		val = readl(cryp->base + AIC_G_VERSION);
++	else
++		val = readl(cryp->base + AIC_VERSION(hw));
++
++	val &= MTK_AIC_VER_MSK;
++	if (val != MTK_AIC_VER11 && val != MTK_AIC_VER12)
++		return -ENXIO;
++
++	if (hw == MTK_RING_MAX)
++		val = readl(cryp->base + AIC_G_OPTIONS);
++	else
++		val = readl(cryp->base + AIC_OPTIONS(hw));
++
++	val &= MTK_AIC_INT_MSK;
++	if (!val || val > 32)
++		return -ENXIO;
++
++	return 0;
++}
++
++static int mtk_aic_init(struct mtk_cryp *cryp, int hw)
++{
++	int err;
++
++	err = mtk_aic_cap_check(cryp, hw);
++	if (err)
++		return err;
++
++	/* Disable all interrupts and set initial configuration */
++	if (hw == MTK_RING_MAX) {
++		writel(0, cryp->base + AIC_G_ENABLE_CTRL);
++		writel(0, cryp->base + AIC_G_POL_CTRL);
++		writel(0, cryp->base + AIC_G_TYPE_CTRL);
++		writel(0, cryp->base + AIC_G_ENABLE_SET);
++	} else {
++		writel(0, cryp->base + AIC_ENABLE_CTRL(hw));
++		writel(0, cryp->base + AIC_POL_CTRL(hw));
++		writel(0, cryp->base + AIC_TYPE_CTRL(hw));
++		writel(0, cryp->base + AIC_ENABLE_SET(hw));
++	}
++
++	return 0;
++}
++
++static int mtk_accelerator_init(struct mtk_cryp *cryp)
++{
++	int i, err;
++
++	/* Initialize advanced interrupt controller(AIC) */
++	for (i = 0; i < MTK_IRQ_NUM; i++) {
++		err = mtk_aic_init(cryp, i);
++		if (err) {
++			dev_err(cryp->dev, "Failed to initialize AIC.\n");
++			return err;
++		}
++	}
++
++	/* Initialize packet engine */
++	err = mtk_packet_engine_setup(cryp);
++	if (err) {
++		dev_err(cryp->dev, "Failed to configure packet engine.\n");
++		return err;
++	}
++
++	return 0;
++}
++
++static void mtk_desc_dma_free(struct mtk_cryp *cryp)
++{
++	int i;
++
++	for (i = 0; i < MTK_RING_MAX; i++) {
++		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
++				  cryp->ring[i]->res_base,
++				  cryp->ring[i]->res_dma);
++		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
++				  cryp->ring[i]->cmd_base,
++				  cryp->ring[i]->cmd_dma);
++		kfree(cryp->ring[i]);
++	}
++}
++
++static int mtk_desc_ring_alloc(struct mtk_cryp *cryp)
++{
++	struct mtk_ring **ring = cryp->ring;
++	int i;
++
++	for (i = 0; i < MTK_RING_MAX; i++) {
++		ring[i] = kzalloc(sizeof(**ring), GFP_KERNEL);
++		if (!ring[i])
++			goto err_cleanup;
++
++		ring[i]->cmd_base = dma_alloc_coherent(cryp->dev,
++						       MTK_DESC_RING_SZ,
++						       &ring[i]->cmd_dma,
++						       GFP_KERNEL);
++		if (!ring[i]->cmd_base)
++			goto err_cleanup;
++
++		ring[i]->res_base = dma_alloc_coherent(cryp->dev,
++						       MTK_DESC_RING_SZ,
++						       &ring[i]->res_dma,
++						       GFP_KERNEL);
++		if (!ring[i]->res_base)
++			goto err_cleanup;
++
++		ring[i]->cmd_next = ring[i]->cmd_base;
++		ring[i]->res_next = ring[i]->res_base;
++	}
++	return 0;
++
++err_cleanup:
++	do {
++		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
++				  ring[i]->res_base, ring[i]->res_dma);
++		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
++				  ring[i]->cmd_base, ring[i]->cmd_dma);
++		kfree(ring[i]);
++	} while (i--);
++	return -ENOMEM;
++}
++
++static int mtk_crypto_probe(struct platform_device *pdev)
++{
++	struct mtk_cryp *cryp;
++	int i, err;
++
++	cryp = devm_kzalloc(&pdev->dev, sizeof(*cryp), GFP_KERNEL);
++	if (!cryp)
++		return -ENOMEM;
++
++	cryp->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(cryp->base))
++		return PTR_ERR(cryp->base);
++
++	for (i = 0; i < MTK_IRQ_NUM; i++) {
++		cryp->irq[i] = platform_get_irq(pdev, i);
++		if (cryp->irq[i] < 0)
++			return cryp->irq[i];
++	}
++
++	cryp->clk_cryp = devm_clk_get_optional(&pdev->dev, NULL);
++	if (IS_ERR(cryp->clk_cryp))
++		return PTR_ERR(cryp->clk_cryp);
++
++	cryp->dev = &pdev->dev;
++	pm_runtime_enable(cryp->dev);
++	pm_runtime_get_sync(cryp->dev);
++
++	err = clk_prepare_enable(cryp->clk_cryp);
++	if (err)
++		goto err_clk_cryp;
++
++	/* Allocate four command/result descriptor rings */
++	err = mtk_desc_ring_alloc(cryp);
++	if (err) {
++		dev_err(cryp->dev, "Unable to allocate descriptor rings.\n");
++		goto err_resource;
++	}
++
++	/* Initialize hardware modules */
++	err = mtk_accelerator_init(cryp);
++	if (err) {
++		dev_err(cryp->dev, "Failed to initialize cryptographic engine.\n");
++		goto err_engine;
++	}
++
++	err = mtk_cipher_alg_register(cryp);
++	if (err) {
++		dev_err(cryp->dev, "Unable to register cipher algorithm.\n");
++		goto err_cipher;
++	}
++
++	platform_set_drvdata(pdev, cryp);
++	return 0;
++
++err_cipher:
++	mtk_dfe_dse_reset(cryp);
++err_engine:
++	mtk_desc_dma_free(cryp);
++err_resource:
++	clk_disable_unprepare(cryp->clk_cryp);
++err_clk_cryp:
++	pm_runtime_put_sync(cryp->dev);
++	pm_runtime_disable(cryp->dev);
++
++	return err;
++}
++
++static void mtk_crypto_remove(struct platform_device *pdev)
++{
++	struct mtk_cryp *cryp = platform_get_drvdata(pdev);
++
++	mtk_cipher_alg_release(cryp);
++	mtk_desc_dma_free(cryp);
++
++	clk_disable_unprepare(cryp->clk_cryp);
++
++	pm_runtime_put_sync(cryp->dev);
++	pm_runtime_disable(cryp->dev);
++	platform_set_drvdata(pdev, NULL);
++}
++
++static const struct of_device_id of_crypto_id[] = {
++	{ .compatible = "intel,xrx500-eip97" },
++	{},
++};
++MODULE_DEVICE_TABLE(of, of_crypto_id);
++
++static struct platform_driver mtk_crypto_driver = {
++	.probe = mtk_crypto_probe,
++	.remove = mtk_crypto_remove,
++	.driver = {
++		   .name = "eip97-xrx500",
++		   .of_match_table = of_crypto_id,
++	},
++};
++module_platform_driver(mtk_crypto_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Ryder Lee <ryder.lee@mediatek.com>");
++MODULE_DESCRIPTION("Driver for the EIP97 cryptographic accelerator of the Intel xRX500");
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+new file mode 100644
+index 000000000000..1962147ed261
+--- /dev/null
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -0,0 +1,230 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Driver for the EIP97 cryptographic accelerator of the Intel xRX500 SoCs.
++ *
++ * This is the MediaTek driver for the same engine, drivers/crypto/mediatek
++ * as it was in Linux 5.11, adapted to a big-endian CPU and to the two
++ * interrupt lines that are wired in this SoC.
++ *
++ * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ */
++
++#ifndef __MTK_PLATFORM_H_
++#define __MTK_PLATFORM_H_
++
++#include <crypto/algapi.h>
++#include <crypto/internal/aead.h>
++#include <crypto/scatterwalk.h>
++#include <crypto/skcipher.h>
++#include <linux/crypto.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/scatterlist.h>
++#include <linux/unaligned.h>
++#include "eip97-regs.h"
++
++#define MTK_RDR_PROC_THRESH	BIT(0)
++#define MTK_RDR_PROC_MODE	BIT(23)
++#define MTK_CNT_RST		BIT(31)
++#define MTK_IRQ_RDR0		BIT(1)
++#define MTK_IRQ_RDR1		BIT(3)
++#define MTK_IRQ_RDR2		BIT(5)
++#define MTK_IRQ_RDR3		BIT(7)
++
++#define SIZE_IN_WORDS(x)	((x) >> 2)
++
++/*
++ * What the engine reads from memory as numbers - descriptors, tokens and the
++ * control words of a context - reaches it in the byte order of the CPU. That
++ * is how the bus of the xRX500 hands over a word, and it was tried on a
++ * GRX350: an engine left alone works with words written the plain way, and
++ * does not with little-endian ones. So these are no u32, unlike in the
++ * MediaTek driver this one comes from.
++ *
++ * Byte strings are a different matter. Packet data goes through the byte
++ * swap of the two ring managers (MTK_DMA_SWAP_DATA below), and what sits in
++ * a context as a string - keys, IVs, digests - is a little-endian number to
++ * the engine: mtk_state_copy() and le32_to_cpu() on the way back.
++ */
++#define mtk_w32(x)		((u32)(x))
++#define MTK_DMA_SWAP_DATA	BIT(8)
++
++static inline void mtk_state_copy(u32 *dst, const void *src, unsigned int len)
++{
++	unsigned int i;
++
++	for (i = 0; i < SIZE_IN_WORDS(len); i++)
++		dst[i] = get_unaligned_le32(src + 4 * i);
++}
++
++/*
++ * The engine has four rings and four ring interrupt controllers, but in the
++ * xRX500 only the outputs of the first two controllers are wired to the
++ * interrupt controller of the SoC. So there are two rings in use, each with
++ * its own line. Ring 0 does AES. Ring 1 is set up and kept for the hash
++ * part of the MediaTek driver, which is not here yet. The third line is the
++ * global one.
++ */
++enum {
++	MTK_RING0,
++	MTK_RING1,
++	MTK_RING_MAX
++};
++
++#define MTK_RING_AES		MTK_RING0
++#define MTK_REC_NUM		1
++#define MTK_IRQ_NUM		3
++
++/**
++ * struct mtk_desc - DMA descriptor
++ * @hdr:	the descriptor control header
++ * @buf:	DMA address of input buffer segment
++ * @ct:		DMA address of command token that control operation flow
++ * @ct_hdr:	the command token control header
++ * @tag:	the user-defined field
++ * @tfm:	DMA address of transform state
++ * @bound:	align descriptors offset boundary
++ *
++ * Structure passed to the crypto engine to describe where source
++ * data needs to be fetched and how it needs to be processed.
++ */
++struct mtk_desc {
++	u32 hdr;
++	u32 buf;
++	u32 ct;
++	u32 ct_hdr;
++	u32 tag;
++	u32 tfm;
++	u32 bound[2];
++};
++
++#define MTK_DESC_NUM		512
++#define MTK_DESC_OFF		SIZE_IN_WORDS(sizeof(struct mtk_desc))
++#define MTK_DESC_SZ		(MTK_DESC_OFF - 2)
++#define MTK_DESC_RING_SZ	((sizeof(struct mtk_desc) * MTK_DESC_NUM))
++#define MTK_DESC_CNT(x)		((MTK_DESC_OFF * (x)) << 2)
++#define MTK_DESC_LAST		mtk_w32(BIT(22))
++#define MTK_DESC_FIRST		mtk_w32(BIT(23))
++#define MTK_DESC_BUF_LEN(x)	mtk_w32(x)
++#define MTK_DESC_CT_LEN(x)	mtk_w32((x) << 24)
++
++/**
++ * struct mtk_ring - Descriptor ring
++ * @cmd_base:	pointer to command descriptor ring base
++ * @cmd_next:	pointer to the next command descriptor
++ * @cmd_dma:	DMA address of command descriptor ring
++ * @res_base:	pointer to result descriptor ring base
++ * @res_next:	pointer to the next result descriptor
++ * @res_prev:	pointer to the previous result descriptor
++ * @res_dma:	DMA address of result descriptor ring
++ *
++ * A descriptor ring is a circular buffer that is used to manage
++ * one or more descriptors. There are two type of descriptor rings;
++ * the command descriptor ring and result descriptor ring.
++ */
++struct mtk_ring {
++	struct mtk_desc *cmd_base;
++	struct mtk_desc *cmd_next;
++	dma_addr_t cmd_dma;
++	struct mtk_desc *res_base;
++	struct mtk_desc *res_next;
++	struct mtk_desc *res_prev;
++	dma_addr_t res_dma;
++};
++
++/**
++ * struct mtk_aes_dma - Structure that holds sg list info
++ * @sg:		pointer to scatter-gather list
++ * @nents:	number of entries in the sg list
++ * @remainder:	remainder of sg list
++ * @sg_len:	number of entries in the sg mapped list
++ */
++struct mtk_aes_dma {
++	struct scatterlist *sg;
++	int nents;
++	u32 remainder;
++	u32 sg_len;
++};
++
++struct mtk_aes_base_ctx;
++struct mtk_aes_rec;
++struct mtk_cryp;
++
++typedef int (*mtk_aes_fn)(struct mtk_cryp *cryp, struct mtk_aes_rec *aes);
++
++/**
++ * struct mtk_aes_rec - AES operation record
++ * @cryp:	pointer to Cryptographic device
++ * @queue:	crypto request queue
++ * @areq:	pointer to async request
++ * @done_task:	the tasklet is use in AES interrupt
++ * @queue_task:	the tasklet is used to dequeue request
++ * @ctx:	pointer to current context
++ * @src:	the structure that holds source sg list info
++ * @dst:	the structure that holds destination sg list info
++ * @aligned_sg:	the scatter list is use to alignment
++ * @real_dst:	pointer to the destination sg list
++ * @resume:	pointer to resume function
++ * @total:	request buffer length
++ * @buf:	pointer to page buffer
++ * @id:		the current use of ring
++ * @flags:	it's describing AES operation state
++ * @lock:	the async queue lock
++ *
++ * Structure used to record AES execution state.
++ */
++struct mtk_aes_rec {
++	struct mtk_cryp *cryp;
++	struct crypto_queue queue;
++	struct crypto_async_request *areq;
++	struct tasklet_struct done_task;
++	struct tasklet_struct queue_task;
++	struct mtk_aes_base_ctx *ctx;
++	struct mtk_aes_dma src;
++	struct mtk_aes_dma dst;
++
++	struct scatterlist aligned_sg;
++	struct scatterlist *real_dst;
++
++	mtk_aes_fn resume;
++
++	size_t total;
++	/* GCM: length of the tag that the engine appends when it encrypts */
++	u32 tagsz;
++	void *buf;
++
++	u8 id;
++	unsigned long flags;
++	/* queue lock */
++	spinlock_t lock;
++};
++
++/**
++ * struct mtk_cryp - Cryptographic device
++ * @base:	pointer to mapped register I/O base
++ * @dev:	pointer to device
++ * @clk_cryp:	pointer to crypto clock
++ * @irq:	global system and rings IRQ
++ * @ring:	pointer to descriptor rings
++ * @aes:	pointer to operation record of AES
++ * @aes_list:	device list of AES
++ *
++ * Structure storing cryptographic device information.
++ */
++struct mtk_cryp {
++	void __iomem *base;
++	struct device *dev;
++	struct clk *clk_cryp;
++	int irq[MTK_IRQ_NUM];
++
++	struct mtk_ring *ring[MTK_RING_MAX];
++	struct mtk_aes_rec *aes[MTK_REC_NUM];
++
++	struct list_head aes_list;
++
++};
++
++int mtk_cipher_alg_register(struct mtk_cryp *cryp);
++void mtk_cipher_alg_release(struct mtk_cryp *cryp);
++
++#endif /* __MTK_PLATFORM_H_ */
+diff --git a/drivers/crypto/eip97-xrx500/eip97-regs.h b/drivers/crypto/eip97-xrx500/eip97-regs.h
+new file mode 100644
+index 000000000000..d3defda7a750
+--- /dev/null
++++ b/drivers/crypto/eip97-xrx500/eip97-regs.h
+@@ -0,0 +1,190 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Support for MediaTek cryptographic accelerator.
++ *
++ * Copyright (c) 2016 MediaTek Inc.
++ * Author: Ryder Lee <ryder.lee@mediatek.com>
++ */
++
++#ifndef __MTK_REGS_H__
++#define __MTK_REGS_H__
++
++/* HIA, Command Descriptor Ring Manager */
++#define CDR_BASE_ADDR_LO(x)		(0x0 + ((x) << 12))
++#define CDR_BASE_ADDR_HI(x)		(0x4 + ((x) << 12))
++#define CDR_DATA_BASE_ADDR_LO(x)	(0x8 + ((x) << 12))
++#define CDR_DATA_BASE_ADDR_HI(x)	(0xC + ((x) << 12))
++#define CDR_ACD_BASE_ADDR_LO(x)		(0x10 + ((x) << 12))
++#define CDR_ACD_BASE_ADDR_HI(x)		(0x14 + ((x) << 12))
++#define CDR_RING_SIZE(x)		(0x18 + ((x) << 12))
++#define CDR_DESC_SIZE(x)		(0x1C + ((x) << 12))
++#define CDR_CFG(x)			(0x20 + ((x) << 12))
++#define CDR_DMA_CFG(x)			(0x24 + ((x) << 12))
++#define CDR_THRESH(x)			(0x28 + ((x) << 12))
++#define CDR_PREP_COUNT(x)		(0x2C + ((x) << 12))
++#define CDR_PROC_COUNT(x)		(0x30 + ((x) << 12))
++#define CDR_PREP_PNTR(x)		(0x34 + ((x) << 12))
++#define CDR_PROC_PNTR(x)		(0x38 + ((x) << 12))
++#define CDR_STAT(x)			(0x3C + ((x) << 12))
++
++/* HIA, Result Descriptor Ring Manager */
++#define RDR_BASE_ADDR_LO(x)		(0x800 + ((x) << 12))
++#define RDR_BASE_ADDR_HI(x)		(0x804 + ((x) << 12))
++#define RDR_DATA_BASE_ADDR_LO(x)	(0x808 + ((x) << 12))
++#define RDR_DATA_BASE_ADDR_HI(x)	(0x80C + ((x) << 12))
++#define RDR_ACD_BASE_ADDR_LO(x)		(0x810 + ((x) << 12))
++#define RDR_ACD_BASE_ADDR_HI(x)		(0x814 + ((x) << 12))
++#define RDR_RING_SIZE(x)		(0x818 + ((x) << 12))
++#define RDR_DESC_SIZE(x)		(0x81C + ((x) << 12))
++#define RDR_CFG(x)			(0x820 + ((x) << 12))
++#define RDR_DMA_CFG(x)			(0x824 + ((x) << 12))
++#define RDR_THRESH(x)			(0x828 + ((x) << 12))
++#define RDR_PREP_COUNT(x)		(0x82C + ((x) << 12))
++#define RDR_PROC_COUNT(x)		(0x830 + ((x) << 12))
++#define RDR_PREP_PNTR(x)		(0x834 + ((x) << 12))
++#define RDR_PROC_PNTR(x)		(0x838 + ((x) << 12))
++#define RDR_STAT(x)			(0x83C + ((x) << 12))
++
++/* HIA, Ring AIC */
++#define AIC_POL_CTRL(x)			(0xE000 - ((x) << 12))
++#define	AIC_TYPE_CTRL(x)		(0xE004 - ((x) << 12))
++#define	AIC_ENABLE_CTRL(x)		(0xE008 - ((x) << 12))
++#define	AIC_RAW_STAL(x)			(0xE00C - ((x) << 12))
++#define	AIC_ENABLE_SET(x)		(0xE00C - ((x) << 12))
++#define	AIC_ENABLED_STAT(x)		(0xE010 - ((x) << 12))
++#define	AIC_ACK(x)			(0xE010 - ((x) << 12))
++#define	AIC_ENABLE_CLR(x)		(0xE014 - ((x) << 12))
++#define	AIC_OPTIONS(x)			(0xE018 - ((x) << 12))
++#define	AIC_VERSION(x)			(0xE01C - ((x) << 12))
++
++/* HIA, Global AIC */
++#define AIC_G_POL_CTRL			0xF800
++#define AIC_G_TYPE_CTRL			0xF804
++#define AIC_G_ENABLE_CTRL		0xF808
++#define AIC_G_RAW_STAT			0xF80C
++#define AIC_G_ENABLE_SET		0xF80C
++#define AIC_G_ENABLED_STAT		0xF810
++#define AIC_G_ACK			0xF810
++#define AIC_G_ENABLE_CLR		0xF814
++#define AIC_G_OPTIONS			0xF818
++#define AIC_G_VERSION			0xF81C
++
++/* HIA, Data Fetch Engine */
++#define DFE_CFG				0xF000
++#define DFE_PRIO_0			0xF010
++#define DFE_PRIO_1			0xF014
++#define DFE_PRIO_2			0xF018
++#define DFE_PRIO_3			0xF01C
++
++/* HIA, Data Fetch Engine access monitoring for CDR */
++#define DFE_RING_REGION_LO(x)		(0xF080 + ((x) << 3))
++#define DFE_RING_REGION_HI(x)		(0xF084 + ((x) << 3))
++
++/* HIA, Data Fetch Engine thread control and status for thread */
++#define DFE_THR_CTRL			0xF200
++#define DFE_THR_STAT			0xF204
++#define DFE_THR_DESC_CTRL		0xF208
++#define DFE_THR_DESC_DPTR_LO		0xF210
++#define DFE_THR_DESC_DPTR_HI		0xF214
++#define DFE_THR_DESC_ACDPTR_LO		0xF218
++#define DFE_THR_DESC_ACDPTR_HI		0xF21C
++
++/* HIA, Data Store Engine */
++#define DSE_CFG				0xF400
++#define DSE_PRIO_0			0xF410
++#define DSE_PRIO_1			0xF414
++#define DSE_PRIO_2			0xF418
++#define DSE_PRIO_3			0xF41C
++
++/* HIA, Data Store Engine access monitoring for RDR */
++#define DSE_RING_REGION_LO(x)		(0xF480 + ((x) << 3))
++#define DSE_RING_REGION_HI(x)		(0xF484 + ((x) << 3))
++
++/* HIA, Data Store Engine thread control and status for thread */
++#define DSE_THR_CTRL			0xF600
++#define DSE_THR_STAT			0xF604
++#define DSE_THR_DESC_CTRL		0xF608
++#define DSE_THR_DESC_DPTR_LO		0xF610
++#define DSE_THR_DESC_DPTR_HI		0xF614
++#define DSE_THR_DESC_S_DPTR_LO		0xF618
++#define DSE_THR_DESC_S_DPTR_HI		0xF61C
++#define DSE_THR_ERROR_STAT		0xF620
++
++/* HIA Global */
++#define HIA_MST_CTRL			0xFFF4
++#define HIA_OPTIONS			0xFFF8
++#define HIA_VERSION			0xFFFC
++
++/* Processing Engine Input Side, Processing Engine */
++#define PE_IN_DBUF_THRESH		0x10000
++#define PE_IN_TBUF_THRESH		0x10100
++
++/* Packet Engine Configuration / Status Registers */
++#define PE_TOKEN_CTRL_STAT		0x11000
++#define PE_FUNCTION_EN			0x11004
++#define PE_CONTEXT_CTRL			0x11008
++#define PE_INTERRUPT_CTRL_STAT		0x11010
++#define PE_CONTEXT_STAT			0x1100C
++#define PE_OUT_TRANS_CTRL_STAT		0x11018
++#define PE_OUT_BUF_CTRL			0x1101C
++
++/* Packet Engine PRNG Registers */
++#define PE_PRNG_STAT			0x11040
++#define PE_PRNG_CTRL			0x11044
++#define PE_PRNG_SEED_L			0x11048
++#define PE_PRNG_SEED_H			0x1104C
++#define PE_PRNG_KEY_0_L			0x11050
++#define PE_PRNG_KEY_0_H			0x11054
++#define PE_PRNG_KEY_1_L			0x11058
++#define PE_PRNG_KEY_1_H			0x1105C
++#define PE_PRNG_RES_0			0x11060
++#define PE_PRNG_RES_1			0x11064
++#define PE_PRNG_RES_2			0x11068
++#define PE_PRNG_RES_3			0x1106C
++#define PE_PRNG_LFSR_L			0x11070
++#define PE_PRNG_LFSR_H			0x11074
++
++/* Packet Engine AIC */
++#define PE_EIP96_AIC_POL_CTRL		0x113C0
++#define PE_EIP96_AIC_TYPE_CTRL		0x113C4
++#define PE_EIP96_AIC_ENABLE_CTRL	0x113C8
++#define PE_EIP96_AIC_RAW_STAT		0x113CC
++#define PE_EIP96_AIC_ENABLE_SET		0x113CC
++#define PE_EIP96_AIC_ENABLED_STAT	0x113D0
++#define PE_EIP96_AIC_ACK		0x113D0
++#define PE_EIP96_AIC_ENABLE_CLR		0x113D4
++#define PE_EIP96_AIC_OPTIONS		0x113D8
++#define PE_EIP96_AIC_VERSION		0x113DC
++
++/* Packet Engine Options & Version Registers */
++#define PE_EIP96_OPTIONS		0x113F8
++#define PE_EIP96_VERSION		0x113FC
++
++/* Processing Engine Output Side */
++#define PE_OUT_DBUF_THRESH		0x11C00
++#define PE_OUT_TBUF_THRESH		0x11D00
++
++/* Processing Engine Local AIC */
++#define PE_AIC_POL_CTRL			0x11F00
++#define PE_AIC_TYPE_CTRL		0x11F04
++#define PE_AIC_ENABLE_CTRL		0x11F08
++#define PE_AIC_RAW_STAT			0x11F0C
++#define PE_AIC_ENABLE_SET		0x11F0C
++#define PE_AIC_ENABLED_STAT		0x11F10
++#define PE_AIC_ENABLE_CLR		0x11F14
++#define PE_AIC_OPTIONS			0x11F18
++#define PE_AIC_VERSION			0x11F1C
++
++/* Processing Engine General Configuration and Version */
++#define PE_IN_FLIGHT			0x11FF0
++#define PE_OPTIONS			0x11FF8
++#define PE_VERSION			0x11FFC
++
++/* EIP-97 - Global */
++#define EIP97_CLOCK_STATE		0x1FFE4
++#define EIP97_FORCE_CLOCK_ON		0x1FFE8
++#define EIP97_FORCE_CLOCK_OFF		0x1FFEC
++#define EIP97_MST_CTRL			0x1FFF4
++#define EIP97_OPTIONS			0x1FFF8
++#define EIP97_VERSION			0x1FFFC
++#endif /* __MTK_REGS_H__ */

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 12:17:29 +0100
+Subject: MIPS: dts: intel-mips: add the EIP-97 of the xRX500
+
+The packet engine at 0x1e100000 with the three interrupt lines that
+are wired, off by default. The order of the lines is that of the
+binding. It was found on a GRX350 by raising the result interrupt of
+ring 0 in each of the four ring interrupt controllers in turn:
+controller 0 raises GIC 90, controller 1 raises GIC 91, the other two
+raise none of 89, 90 and 91.
+
+No clock: the gate is on when the boot loader hands over and the clock
+driver does not register it.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ arch/mips/boot/dts/intel-mips/xrx500.dtsi | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/arch/mips/boot/dts/intel-mips/xrx500.dtsi b/arch/mips/boot/dts/intel-mips/xrx500.dtsi
+index b980aac40ca1..2b233ed2d91a 100644
+--- a/arch/mips/boot/dts/intel-mips/xrx500.dtsi
++++ b/arch/mips/boot/dts/intel-mips/xrx500.dtsi
+@@ -444,6 +444,28 @@ fixed-link {
+ 		};
+ 	};
+ 
++	/*
++	 * EIP-97 packet engine of Inside Secure, in a small configuration:
++	 * one engine, four rings, a command FIFO of sixteen words. Of its
++	 * five interrupt outputs three are wired: the ring interrupt
++	 * controllers 0 and 1 and the global one, in that order here. Which
++	 * line is which was found by raising them one at a time.
++	 *
++	 * The gate of its clock is on when the boot loader hands over, and
++	 * the clock driver does not register it, so nothing turns it off and
++	 * there is no clock to name here. Off until a board has been seen to
++	 * compute with it.
++	 */
++	eip97: crypto@1e100000 {
++		compatible = "intel,xrx500-eip97";
++		reg = <0x1e100000 0x20000>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 90 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 91 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 89 IRQ_TYPE_LEVEL_HIGH>;
++		status = "disabled";
++	};
++
+ 	/*
+ 	 * Packet buffer manager. It owns the segment pools every packet on the
+ 	 * datapath is held in, the enqueue and dequeue managers, the traffic
