@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 14:41:41 +0100
+Subject: crypto: eip97-xrx500: show nothing but the state of the hash
+
+The state of a hash has sixteen words here, for SHA-512. SHA-224 and
+SHA-256 use eight of them, and the other eight were whatever the
+memory of the request held when it was allocated, and after the first
+piece through the engine whatever the buffer for the engine still held
+of the SHA-512 before. export hands out all sixteen.
+
+Clear the state when a hash starts, and take back from the engine only
+the words that this hash has.
+
+Found by reading. A test fills the memory of the request before it
+starts a hash and looks at the upper words of what export gives: it
+found them filled in 30 of 30 cases before this change and in none
+after it. On a Vigor166 (GRX350).
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-sha.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index 381ecb183d5e..946d3ce0d518 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -446,6 +446,12 @@ static int mtk_sha_init(struct ahash_request *req)
+ 	struct mtk_sha_ctx *tctx = crypto_ahash_ctx(crypto_ahash_reqtfm(req));
+ 	struct mtk_sha_reqctx *ctx = ahash_request_ctx(req);
+ 
++	/*
++	 * All of it, not only the words this hash uses: export hands the
++	 * whole state out, and the memory of a request is not ours to show.
++	 */
++	memset(&ctx->state, 0, sizeof(ctx->state));
++
+ 	if (tctx->hmac) {
+ 		memcpy(ctx->state.digest, tctx->istate, sizeof(tctx->istate));
+ 		ctx->state.count = mtk_sha_bs(tctx->alg);
+@@ -654,13 +660,19 @@ static void mtk_sha_queue_task(unsigned long data)
+ static void mtk_sha_done_task(unsigned long data)
+ {
+ 	struct mtk_sha_rec *sha = (struct mtk_sha_rec *)data;
++	struct mtk_sha_ctx *tctx = crypto_ahash_ctx(crypto_ahash_reqtfm(sha->req));
+ 	struct mtk_sha_reqctx *ctx = ahash_request_ctx(sha->req);
+ 	struct mtk_cryp *cryp = sha->cryp;
+ 
+ 	dma_unmap_single(cryp->dev, sha->buf_dma, sha->buf_len, DMA_TO_DEVICE);
+ 	dma_unmap_single(cryp->dev, sha->info_dma, sizeof(*sha->info),
+ 			 DMA_BIDIRECTIONAL);
+-	memcpy(ctx->state.digest, sha->info->digest, sizeof(ctx->state.digest));
++	/*
++	 * Only the words of this hash. The rest of the buffer may still hold
++	 * the state of somebody else's SHA-512.
++	 */
++	memcpy(ctx->state.digest, sha->info->digest,
++	       mtk_sha_words(tctx->alg) * sizeof(u32));
+ 
+ 	mtk_sha_step(cryp, sha);
+ }

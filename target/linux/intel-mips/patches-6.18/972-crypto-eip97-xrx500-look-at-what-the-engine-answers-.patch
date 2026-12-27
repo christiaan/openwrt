@@ -1,0 +1,900 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 14:41:59 +0100
+Subject: crypto: eip97-xrx500: look at what the engine answers, and other
+ loose ends
+
+Things the MediaTek driver this one comes from leaves open, and what is
+done about each:
+
+- The result of a packet was not looked at, except for the tag of a
+  GCM decryption. Now the status of the result ring, the overflow bits
+  of the last result descriptor and the error code in the result token
+  are, for AES and for SHA, and the request ends with -EIO, -EINVAL or
+  -EBADMSG. The masks are those of crypto_safexcel for the same engine.
+
+  That at once showed two things the engine had been complaining about
+  all along when GCM encrypts through the bounce buffer, with the
+  right result all the same: it was given the room for the tag as
+  input, which does not match the length in the token, and a buffer
+  for its output that did not end on a word. The source now ends where
+  the input ends and the buffer is handed over in whole blocks.
+
+- A packet whose interrupt never comes left the queue standing for
+  good. A watchdog now looks for packets that are two seconds overdue.
+  If the result is in the ring it is taken as if the interrupt had
+  come. If it is not, the engine is set up afresh, both rings begin at
+  their first descriptor again, the requests in work end with
+  -ETIMEDOUT and the queues go on. An interrupt that comes with no
+  request in work is answered with IRQ_NONE, so that the interrupt core
+  shuts a line that will not stop.
+
+- GCM kept its own copy of the tag length, set in setauthsize. For a
+  user who never calls that and takes the default of the crypto API
+  the copy stayed zero. The length is now read from the API with every
+  request.
+
+- ECB and CBC padded a request that was not a whole number of blocks
+  and computed it. Such requests are refused; only the last block of a
+  CTR request is padded. An empty request ends at once.
+
+- The descriptors were filled from sg->length where the mapping gives
+  sg_dma_len().
+
+- A request with more pieces of memory than the ring has descriptors
+  ran over the ring. With more than 256 pieces in one direction it now
+  takes the bounce buffer.
+
+- When the allocation of a ring failed, the cleanup went through rings
+  and buffers that had not been allocated, the first of them through a
+  null pointer.
+
+Tested on a Vigor166 (GRX350): 524 checks against results computed on
+another machine, among them GCM without setauthsize, lengths that ECB
+and CBC have to refuse, and a request of 600 pieces. With switches
+that only the test build has: a spoiled token ends the request with an
+error and nothing else, for AES and SHA; a swallowed interrupt is made
+up for by the watchdog and every check still passes; a result that
+never shows ends the request with -ETIMEDOUT, the engine is set up
+afresh and all 524 checks pass after it.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 194 ++++++++++++++-----
+ drivers/crypto/eip97-xrx500/eip97-platform.c |  76 ++++++--
+ drivers/crypto/eip97-xrx500/eip97-platform.h |  91 ++++++++-
+ drivers/crypto/eip97-xrx500/eip97-sha.c      |  84 +++++++-
+ 4 files changed, 375 insertions(+), 70 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 10d611344da9..a0e4d4343641 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -81,8 +81,6 @@
+ #define AES_FLAGS_ENCRYPT	BIT(6)
+ #define AES_FLAGS_BUSY		BIT(7)
+ 
+-#define AES_AUTH_TAG_ERR	mtk_w32(BIT(26))
+-
+ /**
+  * mtk_aes_info - hardware information of AES
+  * @cmd:	command token, hardware instruction
+@@ -151,8 +149,6 @@ struct mtk_aes_ctx {
+ 
+ struct mtk_aes_gcm_ctx {
+ 	struct mtk_aes_base_ctx base;
+-
+-	u32 authsize;
+ };
+ 
+ struct mtk_aes_drv {
+@@ -215,6 +211,10 @@ static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
+ 		if (!IS_ALIGNED(sg->offset, sizeof(u32)))
+ 			return false;
+ 
++		/* more pieces than a request may put into the ring */
++		if (nents >= MTK_DESC_SG_MAX)
++			return false;
++
+ 		if (len <= sg->length) {
+ 			if (!IS_ALIGNED(len, AES_BLOCK_SIZE))
+ 				return false;
+@@ -287,7 +287,7 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	/* Write command descriptors */
+ 	for (nents = 0; nents < slen; ++nents, ssg = sg_next(ssg)) {
+ 		cmd = ring->cmd_next;
+-		cmd->hdr = MTK_DESC_BUF_LEN(ssg->length);
++		cmd->hdr = MTK_DESC_BUF_LEN(sg_dma_len(ssg));
+ 		cmd->buf = mtk_w32(sg_dma_address(ssg));
+ 
+ 		if (nents == 0) {
+@@ -303,17 +303,18 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 			ring->cmd_next = ring->cmd_base;
+ 	}
+ 	/*
+-	 * In place, the last piece is mapped with the room for the tag behind
+-	 * the text, see mtk_aes_gcm_dma(). The engine must not read that.
++	 * The last piece may be mapped with more than the input, see
++	 * mtk_aes_gcm_dma(). The engine must not read that: it takes the
++	 * difference to the length in the token for an error.
+ 	 */
+-	if (aes->tagsz && aes->src.sg == aes->dst.sg)
+-		cmd->hdr -= MTK_DESC_BUF_LEN(aes->tagsz);
++	if (aes->src_extra)
++		cmd->hdr -= MTK_DESC_BUF_LEN(aes->src_extra);
+ 	cmd->hdr |= MTK_DESC_LAST;
+ 
+ 	/* Prepare result descriptors */
+ 	for (nents = 0; nents < dlen; ++nents, dsg = sg_next(dsg)) {
+ 		res = ring->res_next;
+-		res->hdr = MTK_DESC_BUF_LEN(dsg->length);
++		res->hdr = MTK_DESC_BUF_LEN(sg_dma_len(dsg));
+ 		res->buf = mtk_w32(sg_dma_address(dsg));
+ 
+ 		if (nents == 0)
+@@ -333,6 +334,8 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	 * start engine.
+ 	 */
+ 	wmb();
++	aes->deadline = jiffies + MTK_REQ_TIMEOUT;
++	mtk_cryp_watch(cryp);
+ 	/* Start DMA transfer */
+ 	mtk_aes_write(cryp, RDR_PREP_COUNT(aes->id), MTK_DESC_CNT(dlen));
+ 	mtk_aes_write(cryp, CDR_PREP_COUNT(aes->id), MTK_DESC_CNT(slen));
+@@ -468,7 +471,7 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	bool src_aligned, dst_aligned;
+ 
+ 	aes->total = len;
+-	aes->tagsz = 0;
++	aes->src_extra = 0;
+ 	aes->src.sg = src;
+ 	aes->dst.sg = dst;
+ 	aes->real_dst = dst;
+@@ -519,14 +522,16 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	spin_lock_irqsave(&aes->lock, flags);
+ 	if (new_areq)
+ 		ret = crypto_enqueue_request(&aes->queue, new_areq);
+-	if (aes->flags & AES_FLAGS_BUSY) {
++	if ((aes->flags & AES_FLAGS_BUSY) || aes->hold) {
+ 		spin_unlock_irqrestore(&aes->lock, flags);
+ 		return ret;
+ 	}
+ 	backlog = crypto_get_backlog(&aes->queue);
+ 	areq = crypto_dequeue_request(&aes->queue);
+-	if (areq)
++	if (areq) {
+ 		aes->flags |= AES_FLAGS_BUSY;
++		aes->starting = true;
++	}
+ 	spin_unlock_irqrestore(&aes->lock, flags);
+ 
+ 	if (!areq)
+@@ -540,7 +545,71 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	aes->areq = areq;
+ 	aes->ctx = ctx;
+ 
+-	return ctx->start(cryp, aes);
++	ret = ctx->start(cryp, aes);
++	aes->starting = false;
++
++	return ret;
++}
++
++/*
++ * The watchdog's view of the ring, see eip97-platform.h. A packet that is
++ * overdue may be done with only its interrupt missing; then it is taken as
++ * if the interrupt had come.
++ */
++static irqreturn_t mtk_aes_irq(int irq, void *dev_id);
++
++bool mtk_aes_busy(struct mtk_cryp *cryp)
++{
++	return cryp->aes[0]->flags & AES_FLAGS_BUSY;
++}
++
++bool mtk_aes_late(struct mtk_cryp *cryp)
++{
++	struct mtk_aes_rec *aes = cryp->aes[0];
++	unsigned long flags;
++
++	if (!(aes->flags & AES_FLAGS_BUSY) || aes->starting ||
++	    time_before(jiffies, aes->deadline))
++		return false;
++
++	if (mtk_aes_read(cryp, RDR_PROC_COUNT(aes->id)) & MTK_PROC_PKT_MSK) {
++		dev_warn(cryp->dev, "AES result was there without its interrupt\n");
++		aes->deadline = jiffies + MTK_REQ_TIMEOUT;
++		local_irq_save(flags);
++		mtk_aes_irq(0, aes);
++		local_irq_restore(flags);
++		return false;
++	}
++	return true;
++}
++
++void mtk_aes_freeze(struct mtk_cryp *cryp)
++{
++	struct mtk_aes_rec *aes = cryp->aes[0];
++	unsigned long flags;
++
++	spin_lock_irqsave(&aes->lock, flags);
++	aes->hold = true;
++	spin_unlock_irqrestore(&aes->lock, flags);
++	while (aes->starting)
++		usleep_range(100, 200);
++	disable_irq(cryp->irq[MTK_RING_AES]);
++	tasklet_kill(&aes->done_task);
++}
++
++void mtk_aes_thaw(struct mtk_cryp *cryp, bool restarted)
++{
++	struct mtk_aes_rec *aes = cryp->aes[0];
++	bool busy = aes->flags & AES_FLAGS_BUSY;
++
++	enable_irq(cryp->irq[MTK_RING_AES]);
++	aes->hold = false;
++	if (busy && restarted) {
++		mtk_aes_unmap(cryp, aes);
++		mtk_aes_complete(cryp, aes, -ETIMEDOUT);
++	} else {
++		tasklet_schedule(&aes->queue_task);
++	}
+ }
+ 
+ /*
+@@ -701,6 +770,14 @@ static int mtk_aes_crypt(struct skcipher_request *req, u64 mode)
+ 	/* A packet of the engine has its length in 17 bits. */
+ 	if (req->cryptlen > MTK_PKT_MAX - AES_BLOCK_SIZE)
+ 		return -EINVAL;
++	/*
++	 * ECB and CBC work on whole blocks. What mtk_aes_dma() pads is the
++	 * last block of a CTR request, nothing else.
++	 */
++	if (!(mode & AES_FLAGS_CTR) && !IS_ALIGNED(req->cryptlen, AES_BLOCK_SIZE))
++		return -EINVAL;
++	if (!req->cryptlen)
++		return 0;
+ 
+ 	rctx = skcipher_request_ctx(req);
+ 	rctx->mode = mode;
+@@ -819,35 +896,19 @@ static struct skcipher_alg aes_algs[] = {
+ },
+ };
+ 
+-static inline struct mtk_aes_gcm_ctx *
+-mtk_aes_gcm_ctx_cast(struct mtk_aes_base_ctx *ctx)
+-{
+-	return container_of(ctx, struct mtk_aes_gcm_ctx, base);
+-}
+-
+ /*
+  * Engine will verify and compare tag automatically, so we just need
+  * to check returned status which stored in the result descriptor.
+  */
+-static int mtk_aes_gcm_tag_verify(struct mtk_cryp *cryp,
+-				  struct mtk_aes_rec *aes)
+-{
+-	u32 status = cryp->ring[aes->id]->res_prev->ct;
+-
+-	return mtk_aes_complete(cryp, aes, (status & AES_AUTH_TAG_ERR) ?
+-				-EBADMSG : 0);
+-}
+-
+-/* Initialize transform information of GCM mode */
+ static void mtk_aes_gcm_info_init(struct mtk_cryp *cryp,
+ 				  struct mtk_aes_rec *aes,
+ 				  size_t len)
+ {
+ 	struct aead_request *req = aead_request_cast(aes->areq);
+ 	struct mtk_aes_base_ctx *ctx = aes->ctx;
+-	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(ctx);
+ 	struct mtk_aes_info *info = &aes->rctx->info;
+ 	u32 ivsize = crypto_aead_ivsize(crypto_aead_reqtfm(req));
++	u32 authsize = crypto_aead_authsize(crypto_aead_reqtfm(req));
+ 	u32 cnt = 0;
+ 
+ 	aes->rctx->ct_hdr = AES_CT_CTRL_HDR | mtk_w32(len);
+@@ -858,11 +919,11 @@ static void mtk_aes_gcm_info_init(struct mtk_cryp *cryp,
+ 	info->cmd[cnt++] = AES_GCM_CMD3 | mtk_w32(aes->rctx->textlen);
+ 
+ 	if (aes->flags & AES_FLAGS_ENCRYPT) {
+-		info->cmd[cnt++] = AES_GCM_CMD4 | mtk_w32(gctx->authsize);
++		info->cmd[cnt++] = AES_GCM_CMD4 | mtk_w32(authsize);
+ 		info->tfm[0] = AES_TFM_GCM_OUT;
+ 	} else {
+-		info->cmd[cnt++] = AES_GCM_CMD5 | mtk_w32(gctx->authsize);
+-		info->cmd[cnt++] = AES_GCM_CMD6 | mtk_w32(gctx->authsize);
++		info->cmd[cnt++] = AES_GCM_CMD5 | mtk_w32(authsize);
++		info->cmd[cnt++] = AES_GCM_CMD6 | mtk_w32(authsize);
+ 		info->tfm[0] = AES_TFM_GCM_IN;
+ 	}
+ 	aes->rctx->ct_size = cnt;
+@@ -900,7 +961,7 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	 * piece grows by the tag if it has the room, and the request goes
+ 	 * through the bounce buffer if it has not.
+ 	 */
+-	aes->tagsz = 0;
++	aes->src_extra = 0;
+ 	if ((aes->flags & AES_FLAGS_ENCRYPT) && dst_aligned) {
+ 		struct mtk_aes_dma *dma = src == dst ? &aes->src : &aes->dst;
+ 		u32 tagsz = aes->total - len;
+@@ -913,7 +974,8 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 				last = sg_next(last);
+ 			last->length += tagsz;
+ 			dma->remainder -= tagsz;
+-			aes->tagsz = tagsz;
++			if (src == dst)
++				aes->src_extra = tagsz;
+ 		} else {
+ 			mtk_aes_restore_sg(dma);
+ 			if (src == dst)
+@@ -923,7 +985,14 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	}
+ 
+ 	if (!src_aligned || !dst_aligned) {
+-		if (aes->total > AES_BUF_SIZE)
++		/*
++		 * The engine writes whole words and says "buffer overflow"
++		 * when the last one does not fit, so the buffer is given to
++		 * it in whole blocks.
++		 */
++		size_t buflen = ALIGN(aes->total, AES_BLOCK_SIZE);
++
++		if (buflen > AES_BUF_SIZE)
+ 			return mtk_aes_complete(cryp, aes, -ENOMEM);
+ 
+ 		if (!src_aligned) {
+@@ -940,7 +1009,9 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		}
+ 
+ 		sg_init_table(&aes->aligned_sg, 1);
+-		sg_set_buf(&aes->aligned_sg, aes->buf, aes->total);
++		sg_set_buf(&aes->aligned_sg, aes->buf, buflen);
++		if (aes->src.sg == &aes->aligned_sg)
++			aes->src_extra = buflen - len;
+ 	}
+ 
+ 	mtk_aes_gcm_info_init(cryp, aes, len);
+@@ -951,7 +1022,6 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ /* Todo: GMAC */
+ static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ {
+-	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(aes->ctx);
+ 	struct aead_request *req = aead_request_cast(aes->areq);
+ 	struct mtk_aes_reqctx *rctx = aead_request_ctx(req);
+ 	u32 len = req->assoclen + req->cryptlen;
+@@ -961,9 +1031,10 @@ static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	if (aes->flags & AES_FLAGS_ENCRYPT) {
+ 		aes->resume = mtk_aes_transfer_complete;
+ 		/* The engine appends the tag to what it writes. */
+-		aes->total = len + gctx->authsize;
++		aes->total = len + crypto_aead_authsize(crypto_aead_reqtfm(req));
+ 	} else {
+-		aes->resume = mtk_aes_gcm_tag_verify;
++		/* a wrong tag comes back as an error of the packet */
++		aes->resume = mtk_aes_transfer_complete;
+ 		aes->total = len;
+ 	}
+ 
+@@ -973,7 +1044,7 @@ static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ static int mtk_aes_gcm_crypt(struct aead_request *req, u64 mode)
+ {
+ 	struct mtk_aes_base_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
+-	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(ctx);
++	u32 authsize = crypto_aead_authsize(crypto_aead_reqtfm(req));
+ 	struct mtk_aes_reqctx *rctx = aead_request_ctx(req);
+ 	struct mtk_cryp *cryp;
+ 	bool enc = !!(mode & AES_FLAGS_ENCRYPT);
+@@ -983,7 +1054,9 @@ static int mtk_aes_gcm_crypt(struct aead_request *req, u64 mode)
+ 		return -ENODEV;
+ 
+ 	/* Compute text length. */
+-	rctx->textlen = req->cryptlen - (enc ? 0 : gctx->authsize);
++	if (!enc && req->cryptlen < authsize)
++		return -EINVAL;
++	rctx->textlen = req->cryptlen - (enc ? 0 : authsize);
+ 
+ 	if (req->assoclen + req->cryptlen + AES_BLOCK_SIZE > MTK_PKT_MAX)
+ 		return -EINVAL;
+@@ -1047,24 +1120,23 @@ static int mtk_aes_gcm_setkey(struct crypto_aead *aead, const u8 *key,
+ 	return 0;
+ }
+ 
++/*
++ * The length of the tag is the one the crypto API keeps for the transform,
++ * read when a request comes; a copy here would be wrong for everyone who
++ * never sets it and takes the default.
++ */
+ static int mtk_aes_gcm_setauthsize(struct crypto_aead *aead,
+ 				   u32 authsize)
+ {
+-	struct mtk_aes_base_ctx *ctx = crypto_aead_ctx(aead);
+-	struct mtk_aes_gcm_ctx *gctx = mtk_aes_gcm_ctx_cast(ctx);
+-
+ 	/* Same as crypto_gcm_authsize() from crypto/gcm.c */
+ 	switch (authsize) {
+ 	case 8:
+ 	case 12:
+ 	case 16:
+-		break;
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+-
+-	gctx->authsize = authsize;
+-	return 0;
+ }
+ 
+ static int mtk_aes_gcm_encrypt(struct aead_request *req)
+@@ -1119,7 +1191,19 @@ static void mtk_aes_done_task(unsigned long data)
+ 	struct mtk_aes_rec *aes = (struct mtk_aes_rec *)data;
+ 	struct mtk_cryp *cryp = aes->cryp;
+ 
++	int err = mtk_res_error(cryp->ring[aes->id]->res_prev, aes->stat);
++
+ 	mtk_aes_unmap(cryp, aes);
++	if (err) {
++		if (err != -EBADMSG)
++			dev_err_ratelimited(cryp->dev,
++					    "AES packet failed: status %08x, descriptor %08x, token %08x\n",
++					    aes->stat,
++					    cryp->ring[aes->id]->res_prev->hdr,
++					    cryp->ring[aes->id]->res_prev->ct);
++		mtk_aes_complete(cryp, aes, err);
++		return;
++	}
+ 	aes->resume(cryp, aes);
+ }
+ 
+@@ -1132,13 +1216,21 @@ static irqreturn_t mtk_aes_irq(int irq, void *dev_id)
+ 	mtk_aes_write(cryp, RDR_STAT(aes->id), val);
+ 
+ 	if (likely(AES_FLAGS_BUSY & aes->flags)) {
++		aes->stat = val;
+ 		mtk_aes_write(cryp, RDR_PROC_COUNT(aes->id), MTK_CNT_RST);
+ 		mtk_aes_write(cryp, RDR_THRESH(aes->id),
+ 			      MTK_RDR_PROC_THRESH | MTK_RDR_PROC_MODE);
+ 
+ 		tasklet_schedule(&aes->done_task);
+ 	} else {
+-		dev_warn(cryp->dev, "AES interrupt when no active requests.\n");
++		/*
++		 * Not ours to handle: said so, the interrupt core counts it
++		 * and shuts a line that keeps coming, instead of this handler
++		 * keeping a CPU busy for good.
++		 */
++		dev_warn_ratelimited(cryp->dev,
++				     "AES interrupt when no active requests.\n");
++		return IRQ_NONE;
+ 	}
+ 	return IRQ_HANDLED;
+ }
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index deeb932a3714..9461ef2ff806 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -413,18 +413,26 @@ static int mtk_accelerator_init(struct mtk_cryp *cryp)
+ 	return 0;
+ }
+ 
++static void mtk_ring_free(struct mtk_cryp *cryp, struct mtk_ring *ring)
++{
++	if (!ring)
++		return;
++	if (ring->res_base)
++		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ, ring->res_base,
++				  ring->res_dma);
++	if (ring->cmd_base)
++		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ, ring->cmd_base,
++				  ring->cmd_dma);
++	kfree(ring);
++}
++
+ static void mtk_desc_dma_free(struct mtk_cryp *cryp)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < MTK_RING_MAX; i++) {
+-		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
+-				  cryp->ring[i]->res_base,
+-				  cryp->ring[i]->res_dma);
+-		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
+-				  cryp->ring[i]->cmd_base,
+-				  cryp->ring[i]->cmd_dma);
+-		kfree(cryp->ring[i]);
++		mtk_ring_free(cryp, cryp->ring[i]);
++		cryp->ring[i] = NULL;
+ 	}
+ }
+ 
+@@ -458,16 +466,53 @@ static int mtk_desc_ring_alloc(struct mtk_cryp *cryp)
+ 	return 0;
+ 
+ err_cleanup:
+-	do {
+-		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
+-				  ring[i]->res_base, ring[i]->res_dma);
+-		dma_free_coherent(cryp->dev, MTK_DESC_RING_SZ,
+-				  ring[i]->cmd_base, ring[i]->cmd_dma);
+-		kfree(ring[i]);
+-	} while (i--);
++	/* the ring that failed may have a part, the ones before have all */
++	for (; i >= 0; i--) {
++		mtk_ring_free(cryp, ring[i]);
++		ring[i] = NULL;
++	}
+ 	return -ENOMEM;
+ }
+ 
++/*
++ * Start the engine afresh after a packet did not come back. Both rings
++ * begin at their first descriptor again; what was in work is lost and the
++ * caller gives it back to its owner.
++ */
++static int mtk_cryp_restart(struct mtk_cryp *cryp)
++{
++	int i, err = mtk_packet_engine_setup(cryp);
++
++	for (i = 0; i < MTK_RING_MAX; i++) {
++		cryp->ring[i]->cmd_next = cryp->ring[i]->cmd_base;
++		cryp->ring[i]->res_next = cryp->ring[i]->res_base;
++	}
++	return err;
++}
++
++static void mtk_cryp_watchdog(struct work_struct *work)
++{
++	struct mtk_cryp *cryp = container_of(to_delayed_work(work),
++					     struct mtk_cryp, watchdog);
++	bool aes = mtk_aes_late(cryp), sha = mtk_sha_late(cryp);
++
++	if (aes || sha) {
++		int err;
++
++		mtk_aes_freeze(cryp);
++		mtk_sha_freeze(cryp);
++		err = mtk_cryp_restart(cryp);
++		dev_err(cryp->dev, "%s%s packet did not come back, engine started afresh%s\n",
++			aes ? "AES" : "", sha ? (aes ? " and SHA" : "SHA") : "",
++			err ? ", which failed" : "");
++		mtk_aes_thaw(cryp, true);
++		mtk_sha_thaw(cryp, true);
++	}
++
++	if (mtk_aes_busy(cryp) || mtk_sha_busy(cryp))
++		schedule_delayed_work(&cryp->watchdog, MTK_REQ_TIMEOUT / 2);
++}
++
+ static int mtk_crypto_probe(struct platform_device *pdev)
+ {
+ 	struct mtk_cryp *cryp;
+@@ -492,6 +537,7 @@ static int mtk_crypto_probe(struct platform_device *pdev)
+ 		return PTR_ERR(cryp->clk_cryp);
+ 
+ 	cryp->dev = &pdev->dev;
++	INIT_DELAYED_WORK(&cryp->watchdog, mtk_cryp_watchdog);
+ 	pm_runtime_enable(cryp->dev);
+ 	pm_runtime_get_sync(cryp->dev);
+ 
+@@ -531,6 +577,7 @@ static int mtk_crypto_probe(struct platform_device *pdev)
+ err_hash:
+ 	mtk_cipher_alg_release(cryp);
+ err_cipher:
++	cancel_delayed_work_sync(&cryp->watchdog);
+ 	mtk_dfe_dse_reset(cryp);
+ err_engine:
+ 	mtk_desc_dma_free(cryp);
+@@ -549,6 +596,7 @@ static void mtk_crypto_remove(struct platform_device *pdev)
+ 
+ 	mtk_hash_alg_release(cryp);
+ 	mtk_cipher_alg_release(cryp);
++	cancel_delayed_work_sync(&cryp->watchdog);
+ 	mtk_desc_dma_free(cryp);
+ 
+ 	clk_disable_unprepare(cryp->clk_cryp);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 9979c37b3b92..2096b5da1a0f 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -18,10 +18,13 @@
+ #include <crypto/scatterwalk.h>
+ #include <crypto/skcipher.h>
+ #include <linux/crypto.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/scatterlist.h>
+ #include <linux/sizes.h>
++#include <linux/workqueue.h>
+ #include <linux/unaligned.h>
+ #include "eip97-regs.h"
+ 
+@@ -54,6 +57,27 @@
+ /* The length of a packet has 17 bits in descriptor and token. */
+ #define MTK_PKT_MAX		GENMASK(16, 0)
+ 
++/*
++ * A ring is used by one request at a time. This is how many pieces of
++ * memory the request may have in each direction; with more it goes through
++ * the bounce buffer.
++ */
++#define MTK_DESC_SG_MAX		(MTK_DESC_NUM / 2)
++
++/*
++ * A packet that has not come back after this long is looked for: its
++ * result may be there without the interrupt, or the engine is stuck and is
++ * started afresh.
++ */
++#define MTK_REQ_TIMEOUT		msecs_to_jiffies(2000)
++
++/* RDR_STAT: DMA error, descriptor error, the two overflows */
++#define MTK_RDR_STAT_ERR	(BIT(0) | BIT(2) | BIT(6) | BIT(7))
++/* RDR_PROC_COUNT: packets done */
++#define MTK_PROC_PKT_MSK	GENMASK(30, 24)
++/* result descriptor, first word: descriptor or buffer overflow */
++#define MTK_DESC_OVERFLOW	mtk_w32(BIT(20) | BIT(21))
++
+ static inline void mtk_state_copy(u32 *dst, const void *src, unsigned int len)
+ {
+ 	unsigned int i;
+@@ -104,6 +128,27 @@ struct mtk_desc {
+ };
+ 
+ #define MTK_DESC_NUM		512
++/*
++ * What the engine says about a packet: the status of the result ring as
++ * the interrupt found it, the overflow bits of the last result descriptor
++ * and the error code in the result token, which sits above the 17 bits of
++ * the length there. Bit 9 of the code is a wrong authentication tag; the
++ * other masks are those of crypto_safexcel for the same engine.
++ */
++static inline int mtk_res_error(const struct mtk_desc *res, u32 stat)
++{
++	u32 code = res->ct >> 17;
++
++	if ((stat & MTK_RDR_STAT_ERR) || (res->hdr & MTK_DESC_OVERFLOW) ||
++	    (code & 0x4066))
++		return -EIO;
++	if (code & (BIT(7) | BIT(4) | BIT(3) | BIT(0)))
++		return -EINVAL;
++	if (code & BIT(9))
++		return -EBADMSG;
++	return 0;
++}
++
+ #define MTK_DESC_OFF		SIZE_IN_WORDS(sizeof(struct mtk_desc))
+ #define MTK_DESC_SZ		(MTK_DESC_OFF - 2)
+ #define MTK_DESC_RING_SZ	((sizeof(struct mtk_desc) * MTK_DESC_NUM))
+@@ -197,12 +242,22 @@ struct mtk_aes_rec {
+ 	mtk_aes_fn resume;
+ 
+ 	size_t total;
+-	/* GCM: length of the tag that the engine appends when it encrypts */
+-	u32 tagsz;
++	/*
++	 * GCM: bytes at the end of the source pieces that are not input:
++	 * room for the tag that the engine appends, or padding of the
++	 * bounce buffer
++	 */
++	u32 src_extra;
+ 	void *buf;
+ 
+ 	u8 id;
+ 	unsigned long flags;
++	/* RDR_STAT as the interrupt found it */
++	u32 stat;
++	/* when the packet in work is overdue */
++	unsigned long deadline;
++	/* a request is being set up; the engine is being started afresh */
++	bool starting, hold;
+ 	/* queue lock */
+ 	spinlock_t lock;
+ };
+@@ -240,9 +295,17 @@ struct mtk_sha_rec {
+ 	u8 *buf;
+ 	dma_addr_t buf_dma;
+ 	size_t buf_len;
++	/* result descriptor of the piece in work */
++	struct mtk_desc *res;
+ 
+ 	u8 id;
+ 	unsigned long flags;
++	/* RDR_STAT as the interrupt found it */
++	u32 stat;
++	/* when the packet in work is overdue */
++	unsigned long deadline;
++	/* a request is being set up; the engine is being started afresh */
++	bool starting, hold;
+ 	/* queue lock */
+ 	spinlock_t lock;
+ };
+@@ -274,6 +337,9 @@ struct mtk_cryp {
+ 	struct list_head aes_list;
+ 	struct list_head sha_list;
+ 
++	/* looks for packets that do not come back */
++	struct delayed_work watchdog;
++
+ };
+ 
+ int mtk_cipher_alg_register(struct mtk_cryp *cryp);
+@@ -281,4 +347,25 @@ void mtk_cipher_alg_release(struct mtk_cryp *cryp);
+ int mtk_hash_alg_register(struct mtk_cryp *cryp);
+ void mtk_hash_alg_release(struct mtk_cryp *cryp);
+ 
++/* a packet has been handed to the engine */
++static inline void mtk_cryp_watch(struct mtk_cryp *cryp)
++{
++	schedule_delayed_work(&cryp->watchdog, MTK_REQ_TIMEOUT + 1);
++}
++
++/*
++ * For the watchdog. late: a packet is overdue and its result is not there
++ * either. freeze: let nothing new start and nothing finish. thaw: go on,
++ * and if the engine was started afresh give the request in work back with
++ * -ETIMEDOUT. busy: a request is in work.
++ */
++bool mtk_aes_late(struct mtk_cryp *cryp);
++void mtk_aes_freeze(struct mtk_cryp *cryp);
++void mtk_aes_thaw(struct mtk_cryp *cryp, bool restarted);
++bool mtk_aes_busy(struct mtk_cryp *cryp);
++bool mtk_sha_late(struct mtk_cryp *cryp);
++void mtk_sha_freeze(struct mtk_cryp *cryp);
++void mtk_sha_thaw(struct mtk_cryp *cryp, bool restarted);
++bool mtk_sha_busy(struct mtk_cryp *cryp);
++
+ #endif /* __MTK_PLATFORM_H_ */
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index 946d3ce0d518..c869b95968c2 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -233,6 +233,7 @@ static int mtk_sha_xmit(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 
+ 	cmd = ring->cmd_next;
+ 	res = ring->res_next;
++	sha->res = res;
+ 	if (++ring->cmd_next == ring->cmd_base + MTK_DESC_NUM) {
+ 		ring->cmd_next = ring->cmd_base;
+ 		ring->res_next = ring->res_base;
+@@ -254,6 +255,8 @@ static int mtk_sha_xmit(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 	 * start engine.
+ 	 */
+ 	wmb();
++	sha->deadline = jiffies + MTK_REQ_TIMEOUT;
++	mtk_cryp_watch(cryp);
+ 	/* Start DMA transfer */
+ 	mtk_sha_write(cryp, RDR_PREP_COUNT(sha->id), MTK_DESC_CNT(1));
+ 	mtk_sha_write(cryp, CDR_PREP_COUNT(sha->id), MTK_DESC_CNT(1));
+@@ -403,15 +406,17 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 	if (req)
+ 		ret = ahash_enqueue_request(&sha->queue, req);
+ 
+-	if (SHA_FLAGS_BUSY & sha->flags) {
++	if ((SHA_FLAGS_BUSY & sha->flags) || sha->hold) {
+ 		spin_unlock_irqrestore(&sha->lock, flags);
+ 		return ret;
+ 	}
+ 
+ 	backlog = crypto_get_backlog(&sha->queue);
+ 	async_req = crypto_dequeue_request(&sha->queue);
+-	if (async_req)
++	if (async_req) {
+ 		sha->flags |= SHA_FLAGS_BUSY;
++		sha->starting = true;
++	}
+ 	spin_unlock_irqrestore(&sha->lock, flags);
+ 
+ 	if (!async_req)
+@@ -422,6 +427,7 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 
+ 	sha->req = ahash_request_cast(async_req);
+ 	mtk_sha_step(cryp, sha);
++	sha->starting = false;
+ 
+ 	return ret;
+ }
+@@ -664,9 +670,19 @@ static void mtk_sha_done_task(unsigned long data)
+ 	struct mtk_sha_reqctx *ctx = ahash_request_ctx(sha->req);
+ 	struct mtk_cryp *cryp = sha->cryp;
+ 
++	int err = mtk_res_error(sha->res, sha->stat);
++
+ 	dma_unmap_single(cryp->dev, sha->buf_dma, sha->buf_len, DMA_TO_DEVICE);
+ 	dma_unmap_single(cryp->dev, sha->info_dma, sizeof(*sha->info),
+ 			 DMA_BIDIRECTIONAL);
++	if (err) {
++		dev_err_ratelimited(cryp->dev,
++				    "SHA packet failed: status %08x, descriptor %08x, token %08x\n",
++				    sha->stat, sha->res->hdr, sha->res->ct);
++		/* a hash has no tag to be wrong: all of it is an I/O error */
++		mtk_sha_finish_req(cryp, sha, -EIO);
++		return;
++	}
+ 	/*
+ 	 * Only the words of this hash. The rest of the buffer may still hold
+ 	 * the state of somebody else's SHA-512.
+@@ -686,17 +702,79 @@ static irqreturn_t mtk_sha_irq(int irq, void *dev_id)
+ 	mtk_sha_write(cryp, RDR_STAT(sha->id), val);
+ 
+ 	if (likely((SHA_FLAGS_BUSY & sha->flags))) {
++		sha->stat = val;
+ 		mtk_sha_write(cryp, RDR_PROC_COUNT(sha->id), MTK_CNT_RST);
+ 		mtk_sha_write(cryp, RDR_THRESH(sha->id),
+ 			      MTK_RDR_PROC_THRESH | MTK_RDR_PROC_MODE);
+ 
+ 		tasklet_schedule(&sha->done_task);
+ 	} else {
+-		dev_warn(cryp->dev, "SHA interrupt when no active requests.\n");
++		/* see mtk_aes_irq() */
++		dev_warn_ratelimited(cryp->dev,
++				     "SHA interrupt when no active requests.\n");
++		return IRQ_NONE;
+ 	}
+ 	return IRQ_HANDLED;
+ }
+ 
++/* The watchdog's view of the ring, see eip97-platform.h and eip97-aes.c. */
++bool mtk_sha_busy(struct mtk_cryp *cryp)
++{
++	return cryp->sha[0]->flags & SHA_FLAGS_BUSY;
++}
++
++bool mtk_sha_late(struct mtk_cryp *cryp)
++{
++	struct mtk_sha_rec *sha = cryp->sha[0];
++	unsigned long flags;
++
++	if (!(sha->flags & SHA_FLAGS_BUSY) || sha->starting ||
++	    time_before(jiffies, sha->deadline))
++		return false;
++
++	if (mtk_sha_read(cryp, RDR_PROC_COUNT(sha->id)) & MTK_PROC_PKT_MSK) {
++		dev_warn(cryp->dev, "SHA result was there without its interrupt\n");
++		sha->deadline = jiffies + MTK_REQ_TIMEOUT;
++		local_irq_save(flags);
++		mtk_sha_irq(0, sha);
++		local_irq_restore(flags);
++		return false;
++	}
++	return true;
++}
++
++void mtk_sha_freeze(struct mtk_cryp *cryp)
++{
++	struct mtk_sha_rec *sha = cryp->sha[0];
++	unsigned long flags;
++
++	spin_lock_irqsave(&sha->lock, flags);
++	sha->hold = true;
++	spin_unlock_irqrestore(&sha->lock, flags);
++	while (sha->starting)
++		usleep_range(100, 200);
++	disable_irq(cryp->irq[MTK_RING_SHA]);
++	tasklet_kill(&sha->done_task);
++}
++
++void mtk_sha_thaw(struct mtk_cryp *cryp, bool restarted)
++{
++	struct mtk_sha_rec *sha = cryp->sha[0];
++	bool busy = sha->flags & SHA_FLAGS_BUSY;
++
++	enable_irq(cryp->irq[MTK_RING_SHA]);
++	sha->hold = false;
++	if (busy && restarted) {
++		dma_unmap_single(cryp->dev, sha->buf_dma, sha->buf_len,
++				 DMA_TO_DEVICE);
++		dma_unmap_single(cryp->dev, sha->info_dma, sizeof(*sha->info),
++				 DMA_BIDIRECTIONAL);
++		mtk_sha_finish_req(cryp, sha, -ETIMEDOUT);
++	} else {
++		tasklet_schedule(&sha->queue_task);
++	}
++}
++
+ static int mtk_sha_record_init(struct mtk_cryp *cryp)
+ {
+ 	struct mtk_sha_rec *sha;
