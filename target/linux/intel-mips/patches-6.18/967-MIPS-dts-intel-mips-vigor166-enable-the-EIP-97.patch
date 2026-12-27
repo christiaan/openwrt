@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 12:17:29 +0100
+Subject: MIPS: dts: intel-mips: vigor166: enable the EIP-97
+
+AES in ECB, CBC, CTR and GCM mode through the engine was checked
+against results computed elsewhere on this board.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ arch/mips/boot/dts/intel-mips/draytek_vigor166.dts | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+index ebd8ff234e6d..b4f075cb07b6 100644
+--- a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
++++ b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+@@ -169,6 +169,14 @@ &tsens {
+ 	status = "okay";
+ };
+ 
++/*
++ * The crypto engine. AES in ECB, CBC, CTR and GCM mode was checked against
++ * results computed elsewhere on this board.
++ */
++&eip97 {
++	status = "okay";
++};
++
+ &ssc0 {
+ 	/*
+ 	 * The driver numbers the chip-select outputs from base-cs. Its
