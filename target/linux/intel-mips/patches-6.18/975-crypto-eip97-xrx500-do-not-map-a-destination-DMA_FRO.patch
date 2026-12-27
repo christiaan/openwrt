@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 15:25:47 +0100
+Subject: crypto: eip97-xrx500: do not map a destination DMA_FROM_DEVICE
+
+The CPUs of this SoC have no coherent DMA. For a mapping with
+DMA_FROM_DEVICE the kernel then throws away the cache lines of the
+range, whole lines, without writing them back. If the destination of
+a request does not begin and end on a cache line, what the caller has
+just written next to it, in the same line, is lost: memory comes back
+with its content from before.
+
+Seen with a destination of 16 bytes at the start of a larger buffer:
+the bytes behind it were not what had been written there. That was
+8 of 54 GCM checks with source and destination apart, those where the
+lengths allow the engine to write into the destination directly.
+
+Map a destination of its own DMA_BIDIRECTIONAL, which writes the
+lines back first. Source and destination in one, and the bounce
+buffer, were mapped so already.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 9d7a7e6f13e2..1c4b45a785a7 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -357,7 +357,7 @@ static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 			mtk_aes_restore_sg(&aes->src);
+ 	} else {
+ 		dma_unmap_sg(cryp->dev, aes->dst.sg, aes->dst.nents,
+-			     DMA_FROM_DEVICE);
++			     DMA_BIDIRECTIONAL);
+ 
+ 		if (aes->dst.sg != &aes->aligned_sg)
+ 			mtk_aes_restore_sg(&aes->dst);
+@@ -415,8 +415,15 @@ static int mtk_aes_map(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 		if (unlikely(!aes->src.sg_len))
+ 			goto sg_map_err;
+ 
++		/*
++		 * Not DMA_FROM_DEVICE, although the engine only writes there:
++		 * for that a CPU whose DMA is not coherent throws away the
++		 * whole cache lines of the range, and with them what the
++		 * caller has just written next to a destination that does
++		 * not begin and end on a cache line.
++		 */
+ 		aes->dst.sg_len = dma_map_sg(cryp->dev, aes->dst.sg,
+-					     aes->dst.nents, DMA_FROM_DEVICE);
++					     aes->dst.nents, DMA_BIDIRECTIONAL);
+ 		if (unlikely(!aes->dst.sg_len)) {
+ 			dma_unmap_sg(cryp->dev, aes->src.sg, aes->src.nents,
+ 				     DMA_TO_DEVICE);

@@ -1,0 +1,753 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 15:25:47 +0100
+Subject: crypto: eip97-xrx500: take the engine down in order, and out of
+ service when it does not reset
+
+Two things around the watchdog.
+
+When the driver went away, the algorithms were released first, and with
+them the records of both rings, their tasklets and their buffers. The
+watchdog was cancelled after that, so it could run in between and use
+what was gone. The interrupts were freed later still, by devres. And on
+the way up the watchdog could run, with the first AES request, before
+the record of the hash ring existed.
+
+Now there is one order. On the way up everything both rings need is
+there, their interrupts included, before the first algorithm is
+registered. On the way down the algorithms go first, so that nothing
+new comes; then what is in work is waited for; then the watchdog is
+stopped and kept from being started again; then the engine is reset;
+and only then the interrupts, the tasklets, the records and the rings
+go. As the module cannot go while a transform uses it, but a device
+could be unbound by hand all the same, unbinding is switched off.
+
+When the watchdog had the engine reset and the reset failed, it wrote
+that to the log and went on as if it had not: the queues ran again and
+the memory of the request in work was unmapped and given back, with an
+engine of which nobody knew whether it still read and wrote there.
+
+Now a reset that fails takes the engine out of service. The requests
+that wait in the queues end with -EIO, new ones are refused with -EIO.
+The request in work stays mapped and unanswered. The watchdog tries
+the reset again every ten seconds, and only a reset that worked, which
+says that the engine is done with all memory, unmaps the request in
+work, ends it with -ETIMEDOUT and lets the queues run again. An engine
+that is still out of service when the driver goes keeps its memory,
+which is said in the log. The reset now waits up to 20 ms for the
+fetch and store engines to become idle instead of asking once.
+
+Tested on a Vigor166 (GRX350) with a build that can make a result not
+show and a reset fail: of eight GCM requests at once the first, whose
+result did not show, ended with -ETIMEDOUT after the second reset, the
+seven behind it with -EIO at once, as did new requests of every
+algorithm in between; the same for a hash with two failed resets;
+all checks pass afterwards. Loading and unloading three times.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      |  97 +++++++---
+ drivers/crypto/eip97-xrx500/eip97-platform.c | 185 +++++++++++++++----
+ drivers/crypto/eip97-xrx500/eip97-platform.h |  37 +++-
+ drivers/crypto/eip97-xrx500/eip97-sha.c      |  91 ++++++---
+ 4 files changed, 320 insertions(+), 90 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index a0e4d4343641..5cb76d2f0320 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -520,8 +520,13 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	int ret = 0;
+ 
+ 	spin_lock_irqsave(&aes->lock, flags);
+-	if (new_areq)
++	if (new_areq) {
++		if (aes->dead) {
++			spin_unlock_irqrestore(&aes->lock, flags);
++			return -EIO;
++		}
+ 		ret = crypto_enqueue_request(&aes->queue, new_areq);
++	}
+ 	if ((aes->flags & AES_FLAGS_BUSY) || aes->hold) {
+ 		spin_unlock_irqrestore(&aes->lock, flags);
+ 		return ret;
+@@ -601,17 +606,51 @@ void mtk_aes_thaw(struct mtk_cryp *cryp, bool restarted)
+ {
+ 	struct mtk_aes_rec *aes = cryp->aes[0];
+ 	bool busy = aes->flags & AES_FLAGS_BUSY;
++	unsigned long flags;
+ 
+ 	enable_irq(cryp->irq[MTK_RING_AES]);
++	spin_lock_irqsave(&aes->lock, flags);
+ 	aes->hold = false;
++	aes->dead = false;
++	spin_unlock_irqrestore(&aes->lock, flags);
+ 	if (busy && restarted) {
++		/* The engine has been reset: it is done with this memory. */
+ 		mtk_aes_unmap(cryp, aes);
++		local_bh_disable();
+ 		mtk_aes_complete(cryp, aes, -ETIMEDOUT);
++		local_bh_enable();
+ 	} else {
+ 		tasklet_schedule(&aes->queue_task);
+ 	}
+ }
+ 
++void mtk_aes_fail(struct mtk_cryp *cryp)
++{
++	struct mtk_aes_rec *aes = cryp->aes[0];
++	struct crypto_async_request *areq, *backlog;
++	unsigned long flags;
++
++	/*
++	 * The request in work is not touched: it stays mapped and unanswered
++	 * until the engine is known to be quiet, see mtk_aes_thaw().
++	 */
++	for (;;) {
++		spin_lock_irqsave(&aes->lock, flags);
++		aes->dead = true;
++		backlog = crypto_get_backlog(&aes->queue);
++		areq = crypto_dequeue_request(&aes->queue);
++		spin_unlock_irqrestore(&aes->lock, flags);
++		if (!areq)
++			break;
++
++		local_bh_disable();
++		if (backlog)
++			crypto_request_complete(backlog, -EINPROGRESS);
++		crypto_request_complete(areq, -EIO);
++		local_bh_enable();
++	}
++}
++
+ /*
+  * A cipher hands back the IV for what would follow: the last block of
+  * ciphertext for CBC, the next counter for CTR.
+@@ -1280,16 +1319,19 @@ static int mtk_aes_record_init(struct mtk_cryp *cryp)
+ 	return err;
+ }
+ 
+-static void mtk_aes_record_free(struct mtk_cryp *cryp)
++static void mtk_aes_record_free(struct mtk_cryp *cryp, bool quiet)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < MTK_REC_NUM; i++) {
+ 		tasklet_kill(&cryp->aes[i]->done_task);
+ 		tasklet_kill(&cryp->aes[i]->queue_task);
++		if (!quiet)
++			continue;
+ 
+ 		free_pages((unsigned long)cryp->aes[i]->buf, AES_BUF_ORDER);
+ 		kfree(cryp->aes[i]);
++		cryp->aes[i] = NULL;
+ 	}
+ }
+ 
+@@ -1326,55 +1368,62 @@ static int mtk_aes_register_algs(void)
+ 	return err;
+ }
+ 
+-int mtk_cipher_alg_register(struct mtk_cryp *cryp)
++int mtk_aes_rec_init(struct mtk_cryp *cryp)
+ {
+ 	int ret;
+ 
+-	INIT_LIST_HEAD(&cryp->aes_list);
+-
+-	/* Initialize two cipher records */
+ 	ret = mtk_aes_record_init(cryp);
+ 	if (ret)
+-		goto err_record;
++		return ret;
+ 
+ 	ret = devm_request_irq(cryp->dev, cryp->irq[MTK_RING_AES], mtk_aes_irq,
+ 			       0, "eip97-aes", cryp->aes[0]);
+ 	if (ret) {
+ 		dev_err(cryp->dev, "unable to request AES irq.\n");
+-		goto err_res;
++		mtk_aes_record_free(cryp, true);
++		return ret;
+ 	}
+ 
+ 	/* The result ring of AES raises the line of its own controller */
+ 	mtk_aes_write(cryp, AIC_ENABLE_SET(MTK_RING_AES), MTK_IRQ_RDR0);
++	return 0;
++}
+ 
+-	spin_lock(&mtk_aes.lock);
+-	list_add_tail(&cryp->aes_list, &mtk_aes.dev_list);
+-	spin_unlock(&mtk_aes.lock);
+-
+-	ret = mtk_aes_register_algs();
+-	if (ret)
+-		goto err_algs;
++void mtk_aes_rec_free(struct mtk_cryp *cryp, bool quiet)
++{
++	/*
++	 * The interrupt goes first, and devm_free_irq() waits for a handler
++	 * that is running: the handler and its tasklets use the record.
++	 */
++	mtk_aes_write(cryp, AIC_ENABLE_CLR(MTK_RING_AES), MTK_IRQ_RDR0);
++	devm_free_irq(cryp->dev, cryp->irq[MTK_RING_AES], cryp->aes[0]);
++	mtk_aes_record_free(cryp, quiet);
++}
+ 
+-	return 0;
++int mtk_cipher_alg_register(struct mtk_cryp *cryp)
++{
++	int ret;
+ 
+-err_algs:
++	INIT_LIST_HEAD(&cryp->aes_list);
+ 	spin_lock(&mtk_aes.lock);
+-	list_del(&cryp->aes_list);
++	list_add_tail(&cryp->aes_list, &mtk_aes.dev_list);
+ 	spin_unlock(&mtk_aes.lock);
+-err_res:
+-	mtk_aes_record_free(cryp);
+-err_record:
+ 
+-	dev_err(cryp->dev, "AES initialization failed.\n");
++	ret = mtk_aes_register_algs();
++	if (ret) {
++		spin_lock(&mtk_aes.lock);
++		list_del(&cryp->aes_list);
++		spin_unlock(&mtk_aes.lock);
++		dev_err(cryp->dev, "AES initialization failed.\n");
++	}
+ 	return ret;
+ }
+ 
+-void mtk_cipher_alg_release(struct mtk_cryp *cryp)
++void mtk_cipher_alg_unregister(struct mtk_cryp *cryp)
+ {
+ 	spin_lock(&mtk_aes.lock);
+ 	list_del(&cryp->aes_list);
+ 	spin_unlock(&mtk_aes.lock);
+ 
+ 	mtk_aes_unregister_algs();
+-	mtk_aes_record_free(cryp);
+ }
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index 9461ef2ff806..45cc45a08060 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/init.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+@@ -161,24 +162,24 @@ static void mtk_dfe_dse_buf_setup(struct mtk_cryp *cryp,
+ 
+ static int mtk_dfe_dse_state_check(struct mtk_cryp *cryp)
+ {
+-	int ret = -EINVAL;
+ 	u32 val;
+ 
+-	/* Check for completion of all DMA transfers */
+-	val = readl(cryp->base + DFE_THR_STAT);
+-	if (MTK_DFSE_RING_ID(val) == MTK_DFSE_IDLE) {
+-		val = readl(cryp->base + DSE_THR_STAT);
+-		if (MTK_DFSE_RING_ID(val) == MTK_DFSE_IDLE)
+-			ret = 0;
+-	}
+-
+-	if (!ret) {
+-		/* Take DFE/DSE thread out of reset */
+-		writel(0, cryp->base + DFE_THR_CTRL);
+-		writel(0, cryp->base + DSE_THR_CTRL);
+-	} else {
++	/*
++	 * Both threads are held in reset. Wait for them to say that their DMA
++	 * transfers are over: only then does nothing of the engine read or
++	 * write memory any more. If they do not, they stay in reset.
++	 */
++	if (readl_poll_timeout(cryp->base + DFE_THR_STAT, val,
++			       MTK_DFSE_RING_ID(val) == MTK_DFSE_IDLE,
++			       100, 20000) ||
++	    readl_poll_timeout(cryp->base + DSE_THR_STAT, val,
++			       MTK_DFSE_RING_ID(val) == MTK_DFSE_IDLE,
++			       100, 20000))
+ 		return -EBUSY;
+-	}
++
++	/* Take DFE/DSE thread out of reset */
++	writel(0, cryp->base + DFE_THR_CTRL);
++	writel(0, cryp->base + DSE_THR_CTRL);
+ 
+ 	return 0;
+ }
+@@ -479,40 +480,125 @@ static int mtk_desc_ring_alloc(struct mtk_cryp *cryp)
+  * begin at their first descriptor again; what was in work is lost and the
+  * caller gives it back to its owner.
+  */
++
++/*
++ * Stop the engine and set it up again. 0 says that it stopped: that it is
++ * done with all memory it was given, and that both rings are empty.
++ */
+ static int mtk_cryp_restart(struct mtk_cryp *cryp)
+ {
+-	int i, err = mtk_packet_engine_setup(cryp);
++	int i, err;
++
++	err = mtk_packet_engine_setup(cryp);
++	if (err)
++		return err;
+ 
+ 	for (i = 0; i < MTK_RING_MAX; i++) {
+ 		cryp->ring[i]->cmd_next = cryp->ring[i]->cmd_base;
+ 		cryp->ring[i]->res_next = cryp->ring[i]->res_base;
+ 	}
+-	return err;
++	return 0;
++}
++
++/*
++ * Both rings are frozen. Start the engine afresh and let them go on, or
++ * take it out of service. In that order: the queues do not run, and the
++ * memory of the requests in work is not given back, before the engine has
++ * stopped.
++ */
++static int mtk_cryp_recover(struct mtk_cryp *cryp)
++{
++	int err = mtk_cryp_restart(cryp);
++
++	if (err) {
++		if (!cryp->failed)
++			dev_err(cryp->dev,
++				"engine did not come out of its reset (%d): out of service\n",
++				err);
++		cryp->failed = true;
++		mtk_aes_fail(cryp);
++		mtk_sha_fail(cryp);
++		return err;
++	}
++
++	if (cryp->failed)
++		dev_info(cryp->dev, "engine is back in service\n");
++	cryp->failed = false;
++	mtk_aes_thaw(cryp, true);
++	mtk_sha_thaw(cryp, true);
++	return 0;
+ }
+ 
+ static void mtk_cryp_watchdog(struct work_struct *work)
+ {
+ 	struct mtk_cryp *cryp = container_of(to_delayed_work(work),
+ 					     struct mtk_cryp, watchdog);
+-	bool aes = mtk_aes_late(cryp), sha = mtk_sha_late(cryp);
+-
+-	if (aes || sha) {
+-		int err;
+-
+-		mtk_aes_freeze(cryp);
+-		mtk_sha_freeze(cryp);
+-		err = mtk_cryp_restart(cryp);
+-		dev_err(cryp->dev, "%s%s packet did not come back, engine started afresh%s\n",
+-			aes ? "AES" : "", sha ? (aes ? " and SHA" : "SHA") : "",
+-			err ? ", which failed" : "");
+-		mtk_aes_thaw(cryp, true);
+-		mtk_sha_thaw(cryp, true);
++
++	if (!cryp->failed) {
++		bool aes = mtk_aes_late(cryp), sha = mtk_sha_late(cryp);
++
++		if (aes || sha) {
++			dev_err(cryp->dev, "%s%s packet did not come back, engine is started afresh\n",
++				aes ? "AES" : "", sha ? (aes ? " and SHA" : "SHA") : "");
++			mtk_aes_freeze(cryp);
++			mtk_sha_freeze(cryp);
++			mtk_cryp_recover(cryp);
++		}
++	} else {
++		mtk_cryp_recover(cryp);
+ 	}
+ 
+-	if (mtk_aes_busy(cryp) || mtk_sha_busy(cryp))
++	if (cryp->stopping)
++		return;
++	if (cryp->failed)
++		schedule_delayed_work(&cryp->watchdog, MTK_RESET_RETRY);
++	else if (mtk_aes_busy(cryp) || mtk_sha_busy(cryp))
+ 		schedule_delayed_work(&cryp->watchdog, MTK_REQ_TIMEOUT / 2);
+ }
+ 
++/*
++ * The algorithms are gone, nothing new comes. Bring the engine to a stop.
++ * 0 says that it has stopped and that everything it used can be freed.
++ */
++static int mtk_cryp_quiesce(struct mtk_cryp *cryp)
++{
++	unsigned long end = jiffies + 3 * MTK_REQ_TIMEOUT;
++
++	/* What is in work ends by itself, or the watchdog ends it. */
++	while ((mtk_aes_busy(cryp) || mtk_sha_busy(cryp)) && !cryp->failed &&
++	       time_before(jiffies, end))
++		msleep(20);
++
++	/*
++	 * The watchdog uses the records of both rings. It is stopped, and
++	 * kept from being started again, before anything of them goes.
++	 */
++	cryp->stopping = true;
++	cancel_delayed_work_sync(&cryp->watchdog);
++
++	/* one more try for an engine that is out of service */
++	if (cryp->failed)
++		mtk_cryp_recover(cryp);
++	if (cryp->failed || mtk_aes_busy(cryp) || mtk_sha_busy(cryp))
++		return -EBUSY;
++
++	return mtk_dfe_dse_reset(cryp);
++}
++
++static void mtk_cryp_teardown(struct mtk_cryp *cryp)
++{
++	bool quiet = !mtk_cryp_quiesce(cryp);
++
++	if (!quiet)
++		dev_err(cryp->dev,
++			"engine does not stop: the memory it may still use is not given back\n");
++
++	mtk_sha_rec_free(cryp, quiet);
++	mtk_aes_rec_free(cryp, quiet);
++	if (quiet)
++		mtk_desc_dma_free(cryp);
++}
++
+ static int mtk_crypto_probe(struct platform_device *pdev)
+ {
+ 	struct mtk_cryp *cryp;
+@@ -559,6 +645,18 @@ static int mtk_crypto_probe(struct platform_device *pdev)
+ 		goto err_engine;
+ 	}
+ 
++	/*
++	 * Everything both rings need is there before the first algorithm is:
++	 * with the first request the watchdog runs, and it looks at both.
++	 */
++	err = mtk_aes_rec_init(cryp);
++	if (err)
++		goto err_aes_rec;
++
++	err = mtk_sha_rec_init(cryp);
++	if (err)
++		goto err_sha_rec;
++
+ 	err = mtk_cipher_alg_register(cryp);
+ 	if (err) {
+ 		dev_err(cryp->dev, "Unable to register cipher algorithm.\n");
+@@ -575,9 +673,14 @@ static int mtk_crypto_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_hash:
+-	mtk_cipher_alg_release(cryp);
++	mtk_cipher_alg_unregister(cryp);
+ err_cipher:
+-	cancel_delayed_work_sync(&cryp->watchdog);
++	/* requests may have run since the algorithms were there */
++	mtk_cryp_teardown(cryp);
++	goto err_resource;
++err_sha_rec:
++	mtk_aes_rec_free(cryp, true);
++err_aes_rec:
+ 	mtk_dfe_dse_reset(cryp);
+ err_engine:
+ 	mtk_desc_dma_free(cryp);
+@@ -594,10 +697,13 @@ static void mtk_crypto_remove(struct platform_device *pdev)
+ {
+ 	struct mtk_cryp *cryp = platform_get_drvdata(pdev);
+ 
+-	mtk_hash_alg_release(cryp);
+-	mtk_cipher_alg_release(cryp);
+-	cancel_delayed_work_sync(&cryp->watchdog);
+-	mtk_desc_dma_free(cryp);
++	/*
++	 * First nothing new comes, then the engine and the watchdog stop,
++	 * and only then goes what the two of them use.
++	 */
++	mtk_hash_alg_unregister(cryp);
++	mtk_cipher_alg_unregister(cryp);
++	mtk_cryp_teardown(cryp);
+ 
+ 	clk_disable_unprepare(cryp->clk_cryp);
+ 
+@@ -618,6 +724,11 @@ static struct platform_driver mtk_crypto_driver = {
+ 	.driver = {
+ 		   .name = "eip97-xrx500",
+ 		   .of_match_table = of_crypto_id,
++		   /*
++		    * The module cannot go while a transform uses it. Unbinding
++		    * by hand would take the engine from under such users.
++		    */
++		   .suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(mtk_crypto_driver);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 2096b5da1a0f..4ae83ac29dac 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -70,6 +70,8 @@
+  * started afresh.
+  */
+ #define MTK_REQ_TIMEOUT		msecs_to_jiffies(2000)
++/* An engine that did not come out of its reset is tried again this often. */
++#define MTK_RESET_RETRY		msecs_to_jiffies(10000)
+ 
+ /* RDR_STAT: DMA error, descriptor error, the two overflows */
+ #define MTK_RDR_STAT_ERR	(BIT(0) | BIT(2) | BIT(6) | BIT(7))
+@@ -257,7 +259,7 @@ struct mtk_aes_rec {
+ 	/* when the packet in work is overdue */
+ 	unsigned long deadline;
+ 	/* a request is being set up; the engine is being started afresh */
+-	bool starting, hold;
++	bool starting, hold, dead;
+ 	/* queue lock */
+ 	spinlock_t lock;
+ };
+@@ -305,7 +307,7 @@ struct mtk_sha_rec {
+ 	/* when the packet in work is overdue */
+ 	unsigned long deadline;
+ 	/* a request is being set up; the engine is being started afresh */
+-	bool starting, hold;
++	bool starting, hold, dead;
+ 	/* queue lock */
+ 	spinlock_t lock;
+ };
+@@ -339,33 +341,56 @@ struct mtk_cryp {
+ 
+ 	/* looks for packets that do not come back */
+ 	struct delayed_work watchdog;
++	/*
++	 * failed: the engine did not come out of a reset. Nothing is handed to
++	 * it, and what it had in work stays mapped and unanswered, because
++	 * nobody knows whether it still reads and writes that memory.
++	 * stopping: the driver goes away, the watchdog is not started again.
++	 */
++	bool failed;
++	bool stopping;
+ 
+ };
+ 
++/*
++ * rec_init: what a ring needs to work, its interrupt included.
++ * alg_register: the algorithms; from here on requests come.
++ * rec_free with quiet false keeps the memory: the engine did not stop.
++ */
++int mtk_aes_rec_init(struct mtk_cryp *cryp);
++void mtk_aes_rec_free(struct mtk_cryp *cryp, bool quiet);
+ int mtk_cipher_alg_register(struct mtk_cryp *cryp);
+-void mtk_cipher_alg_release(struct mtk_cryp *cryp);
++void mtk_cipher_alg_unregister(struct mtk_cryp *cryp);
++int mtk_sha_rec_init(struct mtk_cryp *cryp);
++void mtk_sha_rec_free(struct mtk_cryp *cryp, bool quiet);
+ int mtk_hash_alg_register(struct mtk_cryp *cryp);
+-void mtk_hash_alg_release(struct mtk_cryp *cryp);
++void mtk_hash_alg_unregister(struct mtk_cryp *cryp);
+ 
+ /* a packet has been handed to the engine */
+ static inline void mtk_cryp_watch(struct mtk_cryp *cryp)
+ {
+-	schedule_delayed_work(&cryp->watchdog, MTK_REQ_TIMEOUT + 1);
++	if (!cryp->stopping)
++		schedule_delayed_work(&cryp->watchdog, MTK_REQ_TIMEOUT + 1);
+ }
+ 
+ /*
+  * For the watchdog. late: a packet is overdue and its result is not there
+  * either. freeze: let nothing new start and nothing finish. thaw: go on,
+  * and if the engine was started afresh give the request in work back with
+- * -ETIMEDOUT. busy: a request is in work.
++ * -ETIMEDOUT; only then, because only then the engine is known to have let
++ * go of the memory. fail: the engine is out of service, give back what
++ * waits in the queue and take nothing new, until thaw. busy: a request is
++ * in work.
+  */
+ bool mtk_aes_late(struct mtk_cryp *cryp);
+ void mtk_aes_freeze(struct mtk_cryp *cryp);
+ void mtk_aes_thaw(struct mtk_cryp *cryp, bool restarted);
+ bool mtk_aes_busy(struct mtk_cryp *cryp);
++void mtk_aes_fail(struct mtk_cryp *cryp);
+ bool mtk_sha_late(struct mtk_cryp *cryp);
+ void mtk_sha_freeze(struct mtk_cryp *cryp);
+ void mtk_sha_thaw(struct mtk_cryp *cryp, bool restarted);
++void mtk_sha_fail(struct mtk_cryp *cryp);
+ bool mtk_sha_busy(struct mtk_cryp *cryp);
+ 
+ #endif /* __MTK_PLATFORM_H_ */
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index c869b95968c2..7e6272a7a223 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -403,8 +403,13 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 	int ret = 0;
+ 
+ 	spin_lock_irqsave(&sha->lock, flags);
+-	if (req)
++	if (req) {
++		if (sha->dead) {
++			spin_unlock_irqrestore(&sha->lock, flags);
++			return -EIO;
++		}
+ 		ret = ahash_enqueue_request(&sha->queue, req);
++	}
+ 
+ 	if ((SHA_FLAGS_BUSY & sha->flags) || sha->hold) {
+ 		spin_unlock_irqrestore(&sha->lock, flags);
+@@ -761,20 +766,51 @@ void mtk_sha_thaw(struct mtk_cryp *cryp, bool restarted)
+ {
+ 	struct mtk_sha_rec *sha = cryp->sha[0];
+ 	bool busy = sha->flags & SHA_FLAGS_BUSY;
++	unsigned long flags;
+ 
+ 	enable_irq(cryp->irq[MTK_RING_SHA]);
++	spin_lock_irqsave(&sha->lock, flags);
+ 	sha->hold = false;
++	sha->dead = false;
++	spin_unlock_irqrestore(&sha->lock, flags);
+ 	if (busy && restarted) {
++		/* The engine has been reset: it is done with this memory. */
+ 		dma_unmap_single(cryp->dev, sha->buf_dma, sha->buf_len,
+ 				 DMA_TO_DEVICE);
+ 		dma_unmap_single(cryp->dev, sha->info_dma, sizeof(*sha->info),
+ 				 DMA_BIDIRECTIONAL);
++		local_bh_disable();
+ 		mtk_sha_finish_req(cryp, sha, -ETIMEDOUT);
++		local_bh_enable();
+ 	} else {
+ 		tasklet_schedule(&sha->queue_task);
+ 	}
+ }
+ 
++void mtk_sha_fail(struct mtk_cryp *cryp)
++{
++	struct mtk_sha_rec *sha = cryp->sha[0];
++	struct crypto_async_request *areq, *backlog;
++	unsigned long flags;
++
++	/* see mtk_aes_fail() */
++	for (;;) {
++		spin_lock_irqsave(&sha->lock, flags);
++		sha->dead = true;
++		backlog = crypto_get_backlog(&sha->queue);
++		areq = crypto_dequeue_request(&sha->queue);
++		spin_unlock_irqrestore(&sha->lock, flags);
++		if (!areq)
++			break;
++
++		local_bh_disable();
++		if (backlog)
++			crypto_request_complete(backlog, -EINPROGRESS);
++		crypto_request_complete(areq, -EIO);
++		local_bh_enable();
++	}
++}
++
+ static int mtk_sha_record_init(struct mtk_cryp *cryp)
+ {
+ 	struct mtk_sha_rec *sha;
+@@ -803,65 +839,74 @@ static int mtk_sha_record_init(struct mtk_cryp *cryp)
+ 	return 0;
+ }
+ 
+-static void mtk_sha_record_free(struct mtk_cryp *cryp)
++static void mtk_sha_record_free(struct mtk_cryp *cryp, bool quiet)
+ {
+ 	struct mtk_sha_rec *sha = cryp->sha[0];
+ 
+ 	tasklet_kill(&sha->done_task);
+ 	tasklet_kill(&sha->queue_task);
++	if (!quiet)
++		return;
++
+ 	free_pages((unsigned long)sha->buf, SHA_BUF_ORDER);
+ 	kfree(sha->info);
+ 	kfree(sha);
++	cryp->sha[0] = NULL;
+ }
+ 
+-int mtk_hash_alg_register(struct mtk_cryp *cryp)
++int mtk_sha_rec_init(struct mtk_cryp *cryp)
+ {
+ 	int err;
+ 
+-	INIT_LIST_HEAD(&cryp->sha_list);
+-
+ 	err = mtk_sha_record_init(cryp);
+ 	if (err)
+-		goto err_record;
++		return err;
+ 
+ 	err = devm_request_irq(cryp->dev, cryp->irq[MTK_RING_SHA], mtk_sha_irq,
+ 			       0, "eip97-sha", cryp->sha[0]);
+ 	if (err) {
+ 		dev_err(cryp->dev, "unable to request sha irq.\n");
+-		goto err_res;
++		mtk_sha_record_free(cryp, true);
++		return err;
+ 	}
+ 
+ 	/* The result ring of SHA raises the line of its own controller */
+ 	mtk_sha_write(cryp, AIC_ENABLE_SET(MTK_RING_SHA), MTK_IRQ_RDR1);
++	return 0;
++}
++
++void mtk_sha_rec_free(struct mtk_cryp *cryp, bool quiet)
++{
++	/* see mtk_aes_rec_free() */
++	mtk_sha_write(cryp, AIC_ENABLE_CLR(MTK_RING_SHA), MTK_IRQ_RDR1);
++	devm_free_irq(cryp->dev, cryp->irq[MTK_RING_SHA], cryp->sha[0]);
++	mtk_sha_record_free(cryp, quiet);
++}
+ 
++int mtk_hash_alg_register(struct mtk_cryp *cryp)
++{
++	int err;
++
++	INIT_LIST_HEAD(&cryp->sha_list);
+ 	spin_lock(&mtk_sha.lock);
+ 	list_add_tail(&cryp->sha_list, &mtk_sha.dev_list);
+ 	spin_unlock(&mtk_sha.lock);
+ 
+ 	err = crypto_register_ahashes(mtk_sha_algs, ARRAY_SIZE(mtk_sha_algs));
+-	if (err)
+-		goto err_algs;
+-
+-	return 0;
+-
+-err_algs:
+-	spin_lock(&mtk_sha.lock);
+-	list_del(&cryp->sha_list);
+-	spin_unlock(&mtk_sha.lock);
+-err_res:
+-	mtk_sha_record_free(cryp);
+-err_record:
+-	dev_err(cryp->dev, "SHA initialization failed.\n");
++	if (err) {
++		spin_lock(&mtk_sha.lock);
++		list_del(&cryp->sha_list);
++		spin_unlock(&mtk_sha.lock);
++		dev_err(cryp->dev, "SHA initialization failed.\n");
++	}
+ 	return err;
+ }
+ 
+-void mtk_hash_alg_release(struct mtk_cryp *cryp)
++void mtk_hash_alg_unregister(struct mtk_cryp *cryp)
+ {
+ 	spin_lock(&mtk_sha.lock);
+ 	list_del(&cryp->sha_list);
+ 	spin_unlock(&mtk_sha.lock);
+ 
+ 	crypto_unregister_ahashes(mtk_sha_algs, ARRAY_SIZE(mtk_sha_algs));
+-	mtk_sha_write(cryp, AIC_ENABLE_CLR(MTK_RING_SHA), MTK_IRQ_RDR1);
+-	mtk_sha_record_free(cryp);
+ }

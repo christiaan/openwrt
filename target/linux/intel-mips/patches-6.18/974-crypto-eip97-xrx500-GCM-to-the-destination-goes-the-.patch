@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 15:25:47 +0100
+Subject: crypto: eip97-xrx500: GCM: to the destination goes the result, and
+ only a good one
+
+A GCM packet has three lengths, each with the associated data in
+front: what the engine reads, with the tag when it decrypts; what it
+writes, with the tag when it encrypts; and what the bounce buffer has
+to hold, the larger of the two. The driver knew one.
+
+When it decrypted through the bounce buffer it copied as many bytes
+back as it had read, which is the length of the tag more than the
+result: 16 bytes behind the plaintext in the destination were
+overwritten, with the tag, or with what the buffer still held from
+the request before when only the destination went through the buffer.
+And a destination of its own had to be as long as the source to be
+used directly.
+
+It also copied back before it looked at what the engine answered. The
+text of a packet whose tag was wrong ended up in the destination.
+
+Now what is copied back is what the engine wrote as the result, the
+text and when encrypting the tag, and only if the engine calls the
+packet good. The associated data in the destination are left alone,
+as the GCM of the kernel does. Where the engine has written into the
+destination directly and then reports an error for a decryption, the
+text is cleared.
+
+Tested on a Vigor166 (GRX350): every GCM vector also with source and
+destination apart, the destination larger than the result and filled
+before. Before this change 18 of 18 decryptions had written behind
+the plaintext and 18 of 18 with a wrong tag had left the plaintext in
+the destination.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 55 ++++++++++++++++----
+ drivers/crypto/eip97-xrx500/eip97-platform.h |  6 +++
+ 2 files changed, 50 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 5cb76d2f0320..9d7a7e6f13e2 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -343,7 +343,8 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	return -EINPROGRESS;
+ }
+ 
+-static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
++static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
++			  int err)
+ {
+ 	dma_unmap_single(cryp->dev, aes->rctx->ct_dma, sizeof(aes->rctx->info),
+ 			 DMA_TO_DEVICE);
+@@ -368,9 +369,26 @@ static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 			mtk_aes_restore_sg(&aes->src);
+ 	}
+ 
+-	if (aes->dst.sg == &aes->aligned_sg)
+-		sg_copy_from_buffer(aes->real_dst, sg_nents(aes->real_dst),
+-				    aes->buf, aes->total);
++	/*
++	 * Back from the bounce buffer goes what the engine has written as its
++	 * result, no byte more, and only when the engine calls it good: the
++	 * text of a GCM packet whose tag is wrong is not for the caller. The
++	 * associated data stay as they are in the destination, as with the
++	 * GCM of the kernel.
++	 */
++	if (aes->dst.sg == &aes->aligned_sg) {
++		if (!err)
++			sg_pcopy_from_buffer(aes->real_dst,
++					     sg_nents(aes->real_dst),
++					     aes->buf + aes->out_skip,
++					     aes->out_len - aes->out_skip,
++					     aes->out_skip);
++	} else if (err && (aes->flags & AES_FLAGS_GCM) &&
++		   !(aes->flags & AES_FLAGS_ENCRYPT)) {
++		/* Without the buffer the engine has written it there already. */
++		sg_zero_buffer(aes->real_dst, sg_nents(aes->real_dst),
++			       aes->out_len - aes->out_skip, aes->out_skip);
++	}
+ }
+ 
+ static int mtk_aes_map(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+@@ -471,6 +489,8 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	bool src_aligned, dst_aligned;
+ 
+ 	aes->total = len;
++	aes->out_len = len;
++	aes->out_skip = 0;
+ 	aes->src_extra = 0;
+ 	aes->src.sg = src;
+ 	aes->dst.sg = dst;
+@@ -615,7 +635,7 @@ void mtk_aes_thaw(struct mtk_cryp *cryp, bool restarted)
+ 	spin_unlock_irqrestore(&aes->lock, flags);
+ 	if (busy && restarted) {
+ 		/* The engine has been reset: it is done with this memory. */
+-		mtk_aes_unmap(cryp, aes);
++		mtk_aes_unmap(cryp, aes, -ETIMEDOUT);
+ 		local_bh_disable();
+ 		mtk_aes_complete(cryp, aes, -ETIMEDOUT);
+ 		local_bh_enable();
+@@ -987,11 +1007,20 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	aes->dst.sg = dst;
+ 	aes->real_dst = dst;
+ 
++	/*
++	 * Three lengths, each with the associated data in front: the engine
++	 * reads len bytes, with the tag when it decrypts; it writes
++	 * aes->out_len bytes, with the tag when it encrypts; and aes->total
++	 * is the larger of the two, which the bounce buffer has to hold.
++	 * A destination of its own need not have room for more than is
++	 * written into it.
++	 */
+ 	src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
+ 	if (src == dst)
+ 		dst_aligned = src_aligned;
+ 	else
+-		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst);
++		dst_aligned = mtk_aes_check_aligned(dst, min(len, aes->out_len),
++						    &aes->dst);
+ 
+ 	/*
+ 	 * When it encrypts, the engine writes the tag behind the text. The
+@@ -1063,17 +1092,21 @@ static int mtk_aes_gcm_start(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ {
+ 	struct aead_request *req = aead_request_cast(aes->areq);
+ 	struct mtk_aes_reqctx *rctx = aead_request_ctx(req);
++	u32 authsize = crypto_aead_authsize(crypto_aead_reqtfm(req));
+ 	u32 len = req->assoclen + req->cryptlen;
+ 
+ 	mtk_aes_set_mode(aes, rctx);
+ 
++	/* a wrong tag comes back as an error of the packet */
++	aes->resume = mtk_aes_transfer_complete;
++	aes->out_skip = req->assoclen;
+ 	if (aes->flags & AES_FLAGS_ENCRYPT) {
+-		aes->resume = mtk_aes_transfer_complete;
+ 		/* The engine appends the tag to what it writes. */
+-		aes->total = len + crypto_aead_authsize(crypto_aead_reqtfm(req));
++		aes->out_len = len + authsize;
++		aes->total = aes->out_len;
+ 	} else {
+-		/* a wrong tag comes back as an error of the packet */
+-		aes->resume = mtk_aes_transfer_complete;
++		/* and takes it off what it has read */
++		aes->out_len = len - authsize;
+ 		aes->total = len;
+ 	}
+ 
+@@ -1232,7 +1265,7 @@ static void mtk_aes_done_task(unsigned long data)
+ 
+ 	int err = mtk_res_error(cryp->ring[aes->id]->res_prev, aes->stat);
+ 
+-	mtk_aes_unmap(cryp, aes);
++	mtk_aes_unmap(cryp, aes, err);
+ 	if (err) {
+ 		if (err != -EBADMSG)
+ 			dev_err_ratelimited(cryp->dev,
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 4ae83ac29dac..dab9eb58507d 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -244,6 +244,12 @@ struct mtk_aes_rec {
+ 	mtk_aes_fn resume;
+ 
+ 	size_t total;
++	/*
++	 * What the engine writes: out_len bytes, of which the first out_skip
++	 * are the associated data of an AEAD, which it copies through.
++	 */
++	size_t out_len;
++	u32 out_skip;
+ 	/*
+ 	 * GCM: bytes at the end of the source pieces that are not input:
+ 	 * room for the tag that the engine appends, or padding of the
