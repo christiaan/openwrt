@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 03:51:14 +0100
+Subject: MIPS: dts: intel-mips: vigor166: leave the top 32 MiB alone
+
+The board has 128 MiB, the boot loader reports 96 MiB and passes
+mem=96M. The device tree handed all 128 MiB to the kernel, on the
+assumption that the boot loader only keeps the rest as a load buffer.
+
+That assumption is wrong. Programs crashed at random, about one run in
+150 of the firewall's rule generator under load, with heap and stack
+contents that the program had never written. A memory test narrows it down: a write
+to the last MiB of RAM (0x27f00000 to 0x27ffffff) is lost now and then,
+or its data ends up 0x200 bytes lower in the same page, always the 16
+bytes at the start of a cache line. One process writing to nothing but
+those pages sees several errors per second, on one CPU, with nothing
+else running. Pages there that are only read keep their contents. In
+the 31 MiB below, and in the rest of RAM, the same test found nothing
+in ten minutes with four instances.
+
+With the region reserved, a kernel module shows the same on the unused
+memory: writes through the cache fail in the last MiB, from either
+core, while uncached writes to the same addresses never did, and
+neither did reads.
+
+What goes on in that MiB is not known. The other boards of this SoC
+family reserve 32 MiB for the second CPU, the 4Kec boot core, and the
+boot loader here leaves out the same amount at the top, so the whole
+region is reserved and not only the part that was seen to fail.
+That leaves 75 MiB of RAM next to the pools of the buffer manager, 62 MiB
+of them for use once the kernel itself is loaded.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ .../boot/dts/intel-mips/draytek_vigor166.dts  | 26 ++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+index 8d3bb3ed6025..d5c3ab412ef6 100644
+--- a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
++++ b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+@@ -35,9 +35,9 @@ chosen {
+ 	};
+ 
+ 	/*
+-	 * 128 MiB. The boot loader reports 96 MiB because it keeps the top
+-	 * 32 MiB as the buffer it loads the vendor OS image into. The vendor
+-	 * OS itself uses all of it ("dram size = 0X8000000 [128M]").
++	 * 128 MiB are fitted. The boot loader reports 96 MiB and passes
++	 * mem=96M: the top 32 MiB are not for this kernel, see the bootcore
++	 * node below.
+ 	 */
+ 	memory@20000000 {
+ 		device_type = "memory";
+@@ -130,6 +130,26 @@ cbm_jbo_pool: cbm-jbo-pool@25c00000 {
+ 			reg = <0x25c00000 0x400000>;
+ 			no-map;
+ 		};
++
++		/*
++		 * The top 32 MiB, which the boot loader leaves out. The other
++		 * boards of this SoC family set the same amount aside for the
++		 * second CPU, the 4Kec boot core.
++		 *
++		 * Handing them to the allocator breaks user space at random:
++		 * a write to the last MiB (0x27f00000 to 0x27ffffff) is lost
++		 * now and then, or lands 0x200 bytes lower in the same page,
++		 * always 16 bytes at the start of a cache line. A memory test
++		 * that writes to nothing but those pages sees several such
++		 * errors per second, while pages that are only read keep their
++		 * contents. Below 0x27f00000 the same test found nothing in
++		 * ten minutes, but who else works in this region is not known,
++		 * so none of it is used.
++		 */
++		bootcore@26000000 {
++			reg = <0x26000000 0x2000000>;
++			no-map;
++		};
+ 	};
+ };
+ 
