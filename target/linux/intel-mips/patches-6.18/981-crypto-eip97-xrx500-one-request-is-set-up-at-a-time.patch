@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 19:04:47 +0100
+Subject: crypto: eip97-xrx500: one request is set up at a time
+
+The queue marks a request as starting while it is set up, and the
+watchdog waits for that mark before it stops the engine. The mark was
+set under the lock, together with BUSY, and cleared when start() came
+back. But BUSY can be gone before that: the request fails in start()
+and is completed there, or the engine answers and the interrupt, on
+another CPU, completes it. Then the next request was set up, on that
+other CPU, and the first call came back and cleared the mark of the
+second.
+
+Take no request from the queue while one is being set up. That alone
+leaves a request lying: whoever looked at the queue in that time, the
+tasklet after the completion or the call that handed in the request,
+found the mark and left, and nothing looks again until the next
+request comes. So the call that set up a request looks at the queue
+again when it finds that request ended already.
+
+A callback that hands in a request from a failed start() no longer has
+it set up inside that start(), either.
+
+Tested on a Vigor166 (GRX350), the interrupts on CPU 0, with a test
+build that waits 50 ms in the set-up and counts set-ups that end while
+another is under way: a request from CPU 1 and a second one from CPU 0
+10 ms later, then 40 from each of the two at once, for GCM and for
+SHA-256. Before: 9 and 12 such set-ups; and without the wait, 1 in
+60000 GCM requests of which 500 failed in start(). With the test in
+the queue alone: none, and the second request was not answered within
+3 s, until a third came. With this patch: none, all answered, 60000
+requests each without the wait. The watchdog and reset cases as
+before.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 19 ++++++++++++++++++-
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 18 ++++++++++--------
+ drivers/crypto/eip97-xrx500/eip97-sha.c      |  9 ++++++++-
+ 3 files changed, 36 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 2e9a681b4f64..cf94ffcc6ab1 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -582,6 +582,7 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	struct crypto_async_request *areq, *backlog;
+ 	struct mtk_aes_base_ctx *ctx;
+ 	unsigned long flags;
++	bool ended;
+ 	int ret = 0;
+ 
+ 	spin_lock_irqsave(&aes->lock, flags);
+@@ -592,7 +593,15 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 		}
+ 		ret = crypto_enqueue_request(&aes->queue, new_areq);
+ 	}
+-	if ((aes->flags & AES_FLAGS_BUSY) || aes->hold) {
++	/*
++	 * starting: a request that failed while it was set up, or that the
++	 * engine has answered already, is no longer BUSY while the call that
++	 * set it up has not come back. Were the next one set up in that time,
++	 * that call would clear starting under it, and the watchdog, which
++	 * waits for starting, could stop the engine in the middle of a
++	 * set-up. So one at a time.
++	 */
++	if ((aes->flags & AES_FLAGS_BUSY) || aes->hold || aes->starting) {
+ 		spin_unlock_irqrestore(&aes->lock, flags);
+ 		return ret;
+ 	}
+@@ -620,9 +629,17 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	ctx->start(cryp, aes);
+ 	spin_lock_irqsave(&aes->lock, flags);
+ 	aes->starting = false;
++	ended = !(aes->flags & AES_FLAGS_BUSY);
+ 	spin_unlock_irqrestore(&aes->lock, flags);
+ 	local_bh_enable();
+ 
++	/*
++	 * The request has ended already. Who looked at the queue since then,
++	 * on another CPU, found starting and left; look again.
++	 */
++	if (ended)
++		tasklet_schedule(&aes->queue_task);
++
+ 	/*
+ 	 * What the queue said when it took the request, as in
+ 	 * mtk_sha_handle_queue(). How a request that was taken ends, its
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index b9c5b74bf4ad..77639b50137c 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -271,10 +271,11 @@ struct mtk_aes_rec {
+ 	unsigned long deadline;
+ 	/*
+ 	 * One lock for the queue and for what says where a request stands:
+-	 * the BUSY bit in flags, a request is in work; starting, it is being
+-	 * set up; sent, a packet of it is at the engine and its result has not
+-	 * been taken; hold and dead, the watchdog has stopped the queue. The
+-	 * interrupt handler takes it too. Callbacks run without it.
++	 * the BUSY bit in flags, a request is in work; starting, one is being
++	 * set up, and until that call has come back no other is; sent, a
++	 * packet of it is at the engine and its result has not been taken;
++	 * hold and dead, the watchdog has stopped the queue. The interrupt
++	 * handler takes it too. Callbacks run without it.
+ 	 */
+ 	bool starting, sent, hold, dead;
+ 	spinlock_t lock;
+@@ -324,10 +325,11 @@ struct mtk_sha_rec {
+ 	unsigned long deadline;
+ 	/*
+ 	 * One lock for the queue and for what says where a request stands:
+-	 * the BUSY bit in flags, a request is in work; starting, it is being
+-	 * set up; sent, a packet of it is at the engine and its result has not
+-	 * been taken; hold and dead, the watchdog has stopped the queue. The
+-	 * interrupt handler takes it too. Callbacks run without it.
++	 * the BUSY bit in flags, a request is in work; starting, one is being
++	 * set up, and until that call has come back no other is; sent, a
++	 * packet of it is at the engine and its result has not been taken;
++	 * hold and dead, the watchdog has stopped the queue. The interrupt
++	 * handler takes it too. Callbacks run without it.
+ 	 */
+ 	bool starting, sent, hold, dead;
+ 	spinlock_t lock;
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index 98f1dab6ece3..a9b3c915b767 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -409,6 +409,7 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 	struct mtk_sha_rec *sha = cryp->sha[0];
+ 	struct crypto_async_request *async_req, *backlog;
+ 	unsigned long flags;
++	bool ended;
+ 	int ret = 0;
+ 
+ 	spin_lock_irqsave(&sha->lock, flags);
+@@ -420,7 +421,8 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 		ret = ahash_enqueue_request(&sha->queue, req);
+ 	}
+ 
+-	if ((SHA_FLAGS_BUSY & sha->flags) || sha->hold) {
++	/* starting: one request is set up at a time, see mtk_aes_handle_queue() */
++	if ((SHA_FLAGS_BUSY & sha->flags) || sha->hold || sha->starting) {
+ 		spin_unlock_irqrestore(&sha->lock, flags);
+ 		return ret;
+ 	}
+@@ -445,9 +447,14 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 	mtk_sha_step(cryp, sha);
+ 	spin_lock_irqsave(&sha->lock, flags);
+ 	sha->starting = false;
++	ended = !(sha->flags & SHA_FLAGS_BUSY);
+ 	spin_unlock_irqrestore(&sha->lock, flags);
+ 	local_bh_enable();
+ 
++	/* ended already: look at the queue again, see mtk_aes_handle_queue() */
++	if (ended)
++		tasklet_schedule(&sha->queue_task);
++
+ 	return ret;
+ }
+ 
