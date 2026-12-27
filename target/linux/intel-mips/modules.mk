@@ -92,15 +92,18 @@ define KernelPackage/crypto-hw-eip97-xrx500
 	CONFIG_CRYPTO_HW=y \
 	CONFIG_CRYPTO_DEV_EIP97_XRX500
   FILES:=$(LINUX_DIR)/drivers/crypto/eip97-xrx500/eip97-xrx500.ko
-  DEPENDS:=@TARGET_intel_mips +kmod-crypto-aead
+  DEPENDS:=@TARGET_intel_mips +kmod-crypto-aead +kmod-crypto-hash \
+	+kmod-crypto-sha256 +kmod-crypto-sha512
   AUTOLOAD:=$(call AutoProbe,eip97-xrx500)
 endef
 
 define KernelPackage/crypto-hw-eip97-xrx500/description
   Kernel support for the EIP-97 packet engine in the GRX350 and GRX550: AES
-  in ECB, CBC, CTR and GCM mode. It binds only where the device tree of the
-  board enables the engine, and then the kernel prefers it to its own code
-  for these algorithms.
+  in ECB, CBC, CTR and GCM mode, and SHA-224, SHA-256, SHA-384 and SHA-512
+  with and without HMAC. It binds only where the device tree of the board
+  enables the engine, and then the kernel prefers it to its own code for
+  these algorithms. The two SHA packages are there for the library code
+  that HMAC uses for its key.
 endef
 
 $(eval $(call KernelPackage,crypto-hw-eip97-xrx500))
