@@ -1,9 +1,47 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Image rules for the DrayTek Vigor166, a GRX350 board that boots from a
-# 16 MiB SPI NOR flash. Its boot loader is a U-Boot derivative, so the kernel
-# is an ordinary legacy uImage and not AVM's EVA container. The load address
-# and the entry point are the SoC's and come from seale.mk.
+# 16 MiB SPI NOR flash.
+#
+# Its boot loader is a U-Boot derivative, but it does not run bootcmd and it
+# does not start a uImage by itself. It wants the vendor's format at 0x100000
+# of the flash:
+#
+#   +0x000  the length of the image, at most 0xf00000
+#   +0x004  a header that it does not read for starting
+#   +0x100  code: it copies 512 KiB from here to 0x80024000 and jumps there
+#   end     the complement of the sum of all words before
+#
+# and it reads the whole image to 0x86000000 before it does that. So the
+# code at 0x100 is a small loader, and the kernel is a uImage at
+# DRAYOS_KERNEL_OFFS behind the start, where the loader unpacks it from
+# and where the kernel's partition parser finds its header (openwrt,offset
+# in the device tree is the same number). drayos-image.py puts the three
+# together.
+#
+# The boot loader's own way of writing an image takes the same file: with
+# the reset key held while the power comes on it waits as a TFTP server at
+# 192.168.1.1 for a file whose name starts with "v166" and ends in ".bin",
+# checks the length and the sum and writes it to 0x100000.
+
+DRAYOS_LOADER_ADDR := 0x80024000
+DRAYOS_IMAGE_BASE := 0x86000000
+DRAYOS_KERNEL_OFFS := 0x10000
+
+define Build/drayos-image
+	rm -rf $@.src
+	$(MAKE) -C lzma-loader \
+		PKG_BUILD_DIR="$@.src" \
+		TARGET_DIR="$(dir $@)" LOADER_NAME="$(notdir $@).loader" \
+		LZMA_TEXT_START=$(DRAYOS_LOADER_ADDR) \
+		IMAGE_BASE=$(DRAYOS_IMAGE_BASE) \
+		IMAGE_OFFS=$(DRAYOS_KERNEL_OFFS) \
+		compile loader.bin
+	$(TOPDIR)/target/linux/intel-mips/image/drayos-image.py \
+		$@.loader.bin $@ $@.new $(DRAYOS_KERNEL_OFFS)
+	mv $@.new $@
+	rm -rf $@.src $@.loader.bin
+endef
 
 define Device/draytek_vigor166
   DEVICE_VENDOR := DrayTek
@@ -12,15 +50,13 @@ define Device/draytek_vigor166
   # Kept n like the other boards of this target: it is not upstream.
   DEFAULT := n
   DEVICE_DTS := draytek_vigor166
-  KERNEL := kernel-bin | append-dtb | lzma | uImage lzma
-  # Not compressed. With the root file system inside, the kernel is far
-  # beyond the 8 MiB that a bootm of this boot loader's age can be expected
-  # to unpack, and an uncompressed image only has to be moved. Loaded with
-  # tftpboot to 0x804fffc0, the payload already sits at 0x80500000.
-  KERNEL_INITRAMFS := kernel-bin | append-dtb | uImage none
-  # The boot loader's command reads this much from the start of the firmware
-  # partition and hands it to bootm.
-  KERNEL_SIZE := 7744k
+  # The loader unpacks either kernel, so the one with the root file system
+  # inside is compressed as well. It is the image for the first
+  # installation: the boot loader writes it, it runs from RAM, and
+  # sysupgrade then writes the real one.
+  KERNEL := kernel-bin | append-dtb | lzma | uImage lzma | drayos-image
+  KERNEL_INITRAMFS := kernel-bin | append-dtb | lzma | uImage lzma | \
+	drayos-image
   # The firmware partition is the 15 MiB behind the boot loader, its
   # environment and the vendor's configuration blocks.
   BLOCKSIZE := 64k

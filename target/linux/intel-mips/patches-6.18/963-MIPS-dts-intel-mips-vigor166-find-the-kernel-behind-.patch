@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Sun, 27 Dec 2026 10:07:18 +0100
+Subject: MIPS: dts: intel-mips: vigor166: find the kernel behind the vendor's
+ image header
+
+The boot loader of the Vigor166 does not start a uImage by itself. What
+it starts is the vendor's format: a word with the length, a header of
+256 bytes, code that it copies to 0x80024000 and runs, and a sum at the
+end. The firmware now has that format, with a small loader as the code
+and the kernel as a uImage at 0x10000 behind the start.
+
+Tell the partition parser where the uImage header is. It then finds
+the root file system on the next erase block behind the kernel as
+before.
+
+Tested on one unit: kernel, rootfs and rootfs_data come out at
+0x100000, 0x480000 and 0x8d0000 of the flash, and the settings
+survived the sysupgrade that changed the format.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ arch/mips/boot/dts/intel-mips/draytek_vigor166.dts | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+index d5c3ab412ef6..ebd8ff234e6d 100644
+--- a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
++++ b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+@@ -188,9 +188,13 @@ flash@1 {
+ 		 * configuration blocks are read-only. The boot loader holds
+ 		 * the unit's Ethernet address in its last eight bytes.
+ 		 *
+-		 * Everything behind them is the firmware: a uImage with the
+-		 * kernel, followed by the root file system. The boot loader
+-		 * reads the kernel from 0x100000.
++		 * Everything behind them is the firmware. The boot loader
++		 * wants the vendor's format at 0x100000: a word with the
++		 * length, a header of 256 bytes and then code that it copies
++		 * to 0x80024000 and starts. That code is a small loader, and
++		 * the kernel is a uImage at a fixed place behind it, which is
++		 * the offset given below. The root file system follows on the
++		 * next erase block.
+ 		 */
+ 		partitions {
+ 			compatible = "fixed-partitions";
+@@ -218,7 +222,8 @@ partition@50000 {
+ 			partition@100000 {
+ 				label = "firmware";
+ 				reg = <0x100000 0xf00000>;
+-				compatible = "denx,uimage";
++				compatible = "openwrt,uimage";
++				openwrt,offset = <0x10000>;
+ 			};
+ 		};
+ 	};
