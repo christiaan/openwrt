@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 12:04:35 +0100
+Subject: crypto: eip97-xrx500: counters under debugfs
+
+Twelve counters, to be read under debugfs in eip97/ and to be set
+there, to zero for one: aes_requests, aes_bytes, sha_requests,
+sha_bytes, dma_direct, bounce_src, bounce_dst, bounce_bytes,
+queue_max_depth, interrupts, timeouts, resets.
+
+They tell which way the requests take, and so what a change to the
+driver does: dma_direct counts the packets the engine took from the
+memory of the caller and wrote there, bounce_src and bounce_dst those
+whose input or output went through a buffer of the driver, and
+bounce_bytes what was copied for that. A hash is always copied.
+
+Tested on a Vigor166 (GRX350): the files are there, can be read and
+set. After the 1385 checks of the test module, on a driver loaded for
+the first time: interrupts is the sum of the two lines in
+/proc/interrupts, timeouts and resets are 0, queue_max_depth is 7 with
+eight requests handed in at once.
+
+Suggested-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 24 +++++++++
+ drivers/crypto/eip97-xrx500/eip97-platform.c | 43 ++++++++++++++++
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 52 ++++++++++++++++++++
+ drivers/crypto/eip97-xrx500/eip97-sha.c      | 10 +++-
+ 4 files changed, 128 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 62a518905614..0d2f2c07724f 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -301,6 +301,7 @@ static inline int mtk_aes_complete(struct mtk_cryp *cryp,
+ 	areq = aes->areq;
+ 	aes->flags &= ~AES_FLAGS_BUSY;
+ 	spin_unlock_irqrestore(&aes->lock, flags);
++	mtk_stat_inc(cryp, MTK_STAT_AES_REQUESTS);
+ 
+ 	/*
+ 	 * Without the lock: the callback may hand in the next request. From
+@@ -546,6 +547,21 @@ static void mtk_aes_info_init(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	aes->rctx->ct_size = cnt;
+ }
+ 
++/* One packet for the engine: what it reads and what is copied for it. */
++static void mtk_aes_count(struct mtk_cryp *cryp, size_t len, size_t in,
++			  size_t out, bool src_direct, bool dst_direct)
++{
++	mtk_stat_add(cryp, MTK_STAT_AES_BYTES, len);
++	if (src_direct && dst_direct)
++		mtk_stat_inc(cryp, MTK_STAT_DMA_DIRECT);
++	if (!src_direct)
++		mtk_stat_inc(cryp, MTK_STAT_BOUNCE_SRC);
++	if (!dst_direct)
++		mtk_stat_inc(cryp, MTK_STAT_BOUNCE_DST);
++	if (in + out)
++		mtk_stat_add(cryp, MTK_STAT_BOUNCE_BYTES, in + out);
++}
++
+ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		       struct scatterlist *src, struct scatterlist *dst,
+ 		       size_t len)
+@@ -584,6 +600,8 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		sg_init_table(&aes->aligned_sg, 1);
+ 		sg_set_buf(&aes->aligned_sg, aes->buf, len + padlen);
+ 	}
++	mtk_aes_count(cryp, len, src_aligned ? 0 : len, dst_aligned ? 0 : len,
++		      src_aligned, dst_aligned);
+ 
+ 	mtk_aes_info_init(cryp, aes, len + padlen);
+ 
+@@ -617,6 +635,7 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	 * set-up. So one at a time.
+ 	 */
+ 	if ((aes->flags & AES_FLAGS_BUSY) || aes->hold || aes->starting) {
++		mtk_stat_max(cryp, MTK_STAT_QUEUE_MAX_DEPTH, aes->queue.qlen);
+ 		spin_unlock_irqrestore(&aes->lock, flags);
+ 		return ret;
+ 	}
+@@ -747,6 +766,7 @@ void mtk_aes_thaw(struct mtk_cryp *cryp, bool restarted)
+ 	spin_unlock_irqrestore(&aes->lock, flags);
+ 	if (busy && restarted) {
+ 		/* The engine has been reset: it is done with this memory. */
++		mtk_stat_inc(cryp, MTK_STAT_TIMEOUTS);
+ 		mtk_aes_unmap(cryp, aes, -ETIMEDOUT);
+ 		local_bh_disable();
+ 		mtk_aes_complete(cryp, aes, -ETIMEDOUT);
+@@ -1201,6 +1221,9 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		if (aes->src.sg == &aes->aligned_sg)
+ 			aes->src_extra = buflen - len;
+ 	}
++	mtk_aes_count(cryp, len, src_aligned ? 0 : len,
++		      dst_aligned ? 0 : aes->out_len - aes->out_skip,
++		      src_aligned, dst_aligned);
+ 
+ 	mtk_aes_gcm_info_init(cryp, aes, len);
+ 
+@@ -1457,6 +1480,7 @@ static irqreturn_t mtk_aes_irq(int irq, void *dev_id)
+ 	unsigned long flags;
+ 	bool taken;
+ 
++	mtk_stat_inc(cryp, MTK_STAT_INTERRUPTS);
+ 	spin_lock_irqsave(&aes->lock, flags);
+ 	taken = mtk_aes_take_result(aes);
+ 	spin_unlock_irqrestore(&aes->lock, flags);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index 45cc45a08060..88febf230e9b 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/init.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+@@ -485,6 +486,45 @@ static int mtk_desc_ring_alloc(struct mtk_cryp *cryp)
+  * Stop the engine and set it up again. 0 says that it stopped: that it is
+  * done with all memory it was given, and that both rings are empty.
+  */
++static const char * const mtk_stat_names[MTK_STAT_NUM] = {
++	[MTK_STAT_AES_REQUESTS]		= "aes_requests",
++	[MTK_STAT_AES_BYTES]		= "aes_bytes",
++	[MTK_STAT_SHA_REQUESTS]		= "sha_requests",
++	[MTK_STAT_SHA_BYTES]		= "sha_bytes",
++	[MTK_STAT_DMA_DIRECT]		= "dma_direct",
++	[MTK_STAT_BOUNCE_SRC]		= "bounce_src",
++	[MTK_STAT_BOUNCE_DST]		= "bounce_dst",
++	[MTK_STAT_BOUNCE_BYTES]		= "bounce_bytes",
++	[MTK_STAT_QUEUE_MAX_DEPTH]	= "queue_max_depth",
++	[MTK_STAT_INTERRUPTS]		= "interrupts",
++	[MTK_STAT_TIMEOUTS]		= "timeouts",
++	[MTK_STAT_RESETS]		= "resets",
++};
++
++static int mtk_stat_get(void *data, u64 *val)
++{
++	*val = atomic64_read(data);
++	return 0;
++}
++
++static int mtk_stat_set(void *data, u64 val)
++{
++	atomic64_set(data, val);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(mtk_stat_fops, mtk_stat_get, mtk_stat_set, "%llu\n");
++
++static void mtk_debugfs_init(struct mtk_cryp *cryp)
++{
++	int i;
++
++	cryp->debugfs = debugfs_create_dir("eip97", NULL);
++	for (i = 0; i < MTK_STAT_NUM; i++)
++		debugfs_create_file_unsafe(mtk_stat_names[i], 0644,
++					   cryp->debugfs, &cryp->stat[i],
++					   &mtk_stat_fops);
++}
++
+ static int mtk_cryp_restart(struct mtk_cryp *cryp)
+ {
+ 	int i, err;
+@@ -524,6 +564,7 @@ static int mtk_cryp_recover(struct mtk_cryp *cryp)
+ 	if (cryp->failed)
+ 		dev_info(cryp->dev, "engine is back in service\n");
+ 	cryp->failed = false;
++	mtk_stat_inc(cryp, MTK_STAT_RESETS);
+ 	mtk_aes_thaw(cryp, true);
+ 	mtk_sha_thaw(cryp, true);
+ 	return 0;
+@@ -670,6 +711,7 @@ static int mtk_crypto_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, cryp);
++	mtk_debugfs_init(cryp);
+ 	return 0;
+ 
+ err_hash:
+@@ -701,6 +743,7 @@ static void mtk_crypto_remove(struct platform_device *pdev)
+ 	 * First nothing new comes, then the engine and the watchdog stop,
+ 	 * and only then goes what the two of them use.
+ 	 */
++	debugfs_remove_recursive(cryp->debugfs);
+ 	mtk_hash_alg_unregister(cryp);
+ 	mtk_cipher_alg_unregister(cryp);
+ 	mtk_cryp_teardown(cryp);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 77639b50137c..5b34e05637c2 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -349,6 +349,37 @@ struct mtk_sha_rec {
+  *
+  * Structure storing cryptographic device information.
+  */
++/*
++ * Counters, to be read under debugfs in eip97/ and set there, to zero for
++ * one. They tell what a change to the driver does to the way the requests
++ * take.
++ *
++ * aes_requests, sha_requests: requests answered, whatever the answer.
++ * aes_bytes, sha_bytes: what the engine was given to read.
++ * dma_direct: packets the engine took from the memory of the caller and
++ * wrote there. bounce_src, bounce_dst: packets whose input, or whose
++ * output, went through a buffer of the driver; bounce_bytes: what was
++ * copied for that. A hash is always copied and counts as bounce_src.
++ * queue_max_depth: the most requests that waited behind the one in work.
++ * interrupts: those of the two rings. timeouts: requests answered with
++ * -ETIMEDOUT. resets: the times the engine was started afresh.
++ */
++enum mtk_stat {
++	MTK_STAT_AES_REQUESTS,
++	MTK_STAT_AES_BYTES,
++	MTK_STAT_SHA_REQUESTS,
++	MTK_STAT_SHA_BYTES,
++	MTK_STAT_DMA_DIRECT,
++	MTK_STAT_BOUNCE_SRC,
++	MTK_STAT_BOUNCE_DST,
++	MTK_STAT_BOUNCE_BYTES,
++	MTK_STAT_QUEUE_MAX_DEPTH,
++	MTK_STAT_INTERRUPTS,
++	MTK_STAT_TIMEOUTS,
++	MTK_STAT_RESETS,
++	MTK_STAT_NUM
++};
++
+ struct mtk_cryp {
+ 	void __iomem *base;
+ 	struct device *dev;
+@@ -373,8 +404,29 @@ struct mtk_cryp {
+ 	bool failed;
+ 	bool stopping;
+ 
++	atomic64_t stat[MTK_STAT_NUM];
++	struct dentry *debugfs;
+ };
+ 
++static inline void mtk_stat_add(struct mtk_cryp *cryp, enum mtk_stat stat,
++				u64 n)
++{
++	atomic64_add(n, &cryp->stat[stat]);
++}
++
++static inline void mtk_stat_inc(struct mtk_cryp *cryp, enum mtk_stat stat)
++{
++	atomic64_inc(&cryp->stat[stat]);
++}
++
++/* The largest value seen. Two at once may lose the smaller of two new ones. */
++static inline void mtk_stat_max(struct mtk_cryp *cryp, enum mtk_stat stat,
++				u64 n)
++{
++	if (n > atomic64_read(&cryp->stat[stat]))
++		atomic64_set(&cryp->stat[stat], n);
++}
++
+ /*
+  * rec_init: what a ring needs to work, its interrupt included.
+  * alg_register: the algorithms; from here on requests come.
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index a9b3c915b767..8c0217b4ec0a 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -358,6 +358,7 @@ static void mtk_sha_finish_req(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 	spin_lock_irqsave(&sha->lock, flags);
+ 	sha->flags &= ~SHA_FLAGS_BUSY;
+ 	spin_unlock_irqrestore(&sha->lock, flags);
++	mtk_stat_inc(cryp, MTK_STAT_SHA_REQUESTS);
+ 
+ 	/* without the lock, see mtk_aes_complete() */
+ 	ahash_request_complete(req, err);
+@@ -386,9 +387,13 @@ static int mtk_sha_step(struct mtk_cryp *cryp, struct mtk_sha_rec *sha)
+ 
+ 	if (len < left)
+ 		len = round_down(len, bs);
+-	if (len)
++	if (len) {
+ 		sg_pcopy_to_buffer(req->src, sg_nents(req->src), sha->buf,
+ 				   len, ctx->offset);
++		mtk_stat_add(cryp, MTK_STAT_SHA_BYTES, len);
++		mtk_stat_inc(cryp, MTK_STAT_BOUNCE_SRC);
++		mtk_stat_add(cryp, MTK_STAT_BOUNCE_BYTES, len);
++	}
+ 	ctx->offset += len;
+ 	ctx->state.count += len;
+ 
+@@ -423,6 +428,7 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 
+ 	/* starting: one request is set up at a time, see mtk_aes_handle_queue() */
+ 	if ((SHA_FLAGS_BUSY & sha->flags) || sha->hold || sha->starting) {
++		mtk_stat_max(cryp, MTK_STAT_QUEUE_MAX_DEPTH, sha->queue.qlen);
+ 		spin_unlock_irqrestore(&sha->lock, flags);
+ 		return ret;
+ 	}
+@@ -745,6 +751,7 @@ static irqreturn_t mtk_sha_irq(int irq, void *dev_id)
+ 	unsigned long flags;
+ 	bool taken;
+ 
++	mtk_stat_inc(cryp, MTK_STAT_INTERRUPTS);
+ 	spin_lock_irqsave(&sha->lock, flags);
+ 	taken = mtk_sha_take_result(sha);
+ 	spin_unlock_irqrestore(&sha->lock, flags);
+@@ -832,6 +839,7 @@ void mtk_sha_thaw(struct mtk_cryp *cryp, bool restarted)
+ 				 DMA_TO_DEVICE);
+ 		dma_unmap_single(cryp->dev, sha->info_dma, sizeof(*sha->info),
+ 				 DMA_BIDIRECTIONAL);
++		mtk_stat_inc(cryp, MTK_STAT_TIMEOUTS);
+ 		local_bh_disable();
+ 		mtk_sha_finish_req(cryp, sha, -ETIMEDOUT);
+ 		local_bh_enable();
