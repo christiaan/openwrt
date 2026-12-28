@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 12:42:43 +0100
+Subject: crypto: eip97-xrx500: queue_max_depth: an atomic maximum
+
+The counter of the longest queue was read and then set. Two callers at
+once could leave the smaller of two new values there. Exchange it in a
+loop that ends when the value is there or a larger one is.
+
+Tested on a Vigor166 (GRX350): 7 after the check that hands in eight
+requests at once, still 7 after 20000 requests each from two CPUs at
+once; the file can be set. 1387 checks.
+
+Suggested-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 5b34e05637c2..c28a8b5dd2d6 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -419,12 +419,15 @@ static inline void mtk_stat_inc(struct mtk_cryp *cryp, enum mtk_stat stat)
+ 	atomic64_inc(&cryp->stat[stat]);
+ }
+ 
+-/* The largest value seen. Two at once may lose the smaller of two new ones. */
++/* The largest value seen. */
+ static inline void mtk_stat_max(struct mtk_cryp *cryp, enum mtk_stat stat,
+ 				u64 n)
+ {
+-	if (n > atomic64_read(&cryp->stat[stat]))
+-		atomic64_set(&cryp->stat[stat], n);
++	atomic64_t *v = &cryp->stat[stat];
++	s64 old = atomic64_read(v);
++
++	while (n > (u64)old && !atomic64_try_cmpxchg(v, &old, n))
++		;
+ }
+ 
+ /*
