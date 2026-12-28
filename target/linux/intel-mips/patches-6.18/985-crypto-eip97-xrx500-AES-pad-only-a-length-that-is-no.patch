@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 12:42:43 +0100
+Subject: crypto: eip97-xrx500: AES: pad only a length that is not a number of
+ words
+
+A request for ECB, CBC or CTR that goes through the bounce buffer was
+padded to a block, and the engine was told the padded length. That
+was right as long as a request went through the buffer with both of
+its lists or with none. Since lists of pieces of any length go to the
+engine as they are, one list can go through the buffer alone, when it
+has more pieces than a request may put into the ring, and the other
+one gives or takes the length of the request and no more. With a
+length that is a number of words but not of blocks the engine then got
+fewer bytes than it was told, or had more to write than there was
+room for.
+
+Pad only a length that is not a number of words. Such a request goes
+through the buffer with both lists.
+
+Tested on a Vigor166 (GRX350): CTR, 300 bytes, one piece on one side
+and 300 pieces of a byte on the other. Before: -EINVAL with the pieces
+as the destination, -EIO with the pieces as the source. With this
+patch the result of the same request from one piece. 1387 checks.
+
+Reported-by: Marc Torlo
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index c78c535a2403..29255c1561d7 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -579,7 +579,15 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst);
+ 
+ 	if (!src_aligned || !dst_aligned) {
+-		padlen = mtk_aes_padlen(len);
++		/*
++		 * Padded is what the engine could not write as it is, a
++		 * total that is not a number of words; then both lists go
++		 * through the buffer. When only one of them does, for the
++		 * number of its pieces, the other gives or takes len bytes
++		 * and the packet must not be longer than that.
++		 */
++		if (!IS_ALIGNED(len, sizeof(u32)))
++			padlen = mtk_aes_padlen(len);
+ 
+ 		if (len + padlen > AES_BUF_SIZE)
+ 			return mtk_aes_abort(cryp, aes, -ENOMEM);
