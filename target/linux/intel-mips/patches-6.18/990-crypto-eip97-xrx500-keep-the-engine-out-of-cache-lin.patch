@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 20:19:50 +0100
+Subject: crypto: eip97-xrx500: keep the engine out of cache lines it shares
+
+The DMA of this CPU is not coherent. Mapping a destination empties the
+cache for it, and then the engine writes to the memory behind. A cache
+line that the CPU touches before the engine has written it is in the
+cache again with what was there before: a read of the result then
+returns the old bytes, and a line that was written to goes back to the
+memory over the result.
+
+Nobody touches the destination of a request that is under way. But a
+piece of it that does not begin and end on a cache line shares its
+first or its last line with what lies beside it, and that is the
+caller's to use at any time. kTLS takes its records one behind the
+other out of one page and writes the header of the next record while
+this one is encrypted. That was not seen to go wrong so far; in the
+throughput test all but 6 of 40536 of its records went through the
+bounce buffer for their length.
+
+Let the engine write into the memory of the caller only the cache
+lines that a piece fills. What a piece has before its first whole line
+and behind its last is written into the buffer of the driver, which is
+free when the destination does not go through it, and copied when the
+packet is done. Edges that follow each other share a result descriptor.
+A destination that would take more than 256 result descriptors, or
+more edges than the buffer holds, goes through the buffer as a whole,
+as one with more than 256 pieces did. The line is that of the caches
+of the CPU, 32 bytes in the xRX500; dma_get_cache_alignment() has 128
+for any MIPS, and with that four times the bytes were copied.
+
+The edges are not copied after a packet that the engine did not
+finish: they would be what an earlier request left in the buffer.
+
+Tested on a Vigor166 (GRX350). A new check: GCM requests of 8000
+bytes whose destination begins or ends in the middle of a cache line,
+in place and with a destination of their own, and while a request is
+under way the caller reads or writes the byte beside it. Before, in
+each of these eight cases 272 to 300 of 300 results were wrong in the
+bytes of that line; with nothing touched, none. After: none in any
+case. Another new check has a destination of 127 and of 128 pieces
+that all begin and end within a line, with the gaps between them
+watched. 1389 checks in all, lists cut at random (99000 requests),
+20000 requests each from two CPUs at once for GCM and for SHA-256,
+and the kTLS checks (TLS 1.2 and 1.3, echo and sendfile, records
+that were tampered with).
+
+It costs something. Requests a second before and after, the driver
+built as it is in the tree, one request at a time, the mean of two
+runs each, for 64, 1424 and 16384 bytes:
+
+GCM, one piece that begins on a line:
+  85200 -> 84200   64500 -> 58100   13670 -> 13330
+GCM, associated data and text in a piece each, the text beginning
+within a line:
+  78000 -> 61200   60100 -> 49700   12980 -> 12070
+CBC, one piece that begins on a line:
+  84600 -> 76600   63600 -> 55500   13490 -> 13250
+SHA-256 as before.
+
+That is 1.7 to 3.5 us for a small request with edges: the mapping of
+the buffer, the further descriptors, and the copy with its cache
+misses. CBC with 64 bytes has no edge and loses 1.2 us all the same;
+where they go is not known.
+
+The hash side is not affected: the engine writes its result into
+memory that the driver has allocated for it.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 268 +++++++++++++++++--
+ drivers/crypto/eip97-xrx500/eip97-platform.h |   8 +
+ 2 files changed, 253 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 4f40d62c7869..82d7390e1450 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -286,6 +286,7 @@ static inline void mtk_aes_dma_init(struct mtk_aes_rec *aes,
+ 	aes->dst.remainder = 0;
+ 	aes->real_dst = dst;
+ 	aes->src_extra = 0;
++	aes->edge_len = 0;
+ }
+ 
+ static inline int mtk_aes_complete(struct mtk_cryp *cryp,
+@@ -317,6 +318,135 @@ static bool mtk_aes_take_result(struct mtk_aes_rec *aes);
+  * Write descriptors for processing. This will configure the engine, load
+  * the transform information and then start the packet processing.
+  */
++/*
++ * A CPU whose DMA is not coherent may have a cache line of the destination
++ * in its cache while the engine writes to the memory behind it, and then
++ * the caller reads what was there before, or the old bytes are written back
++ * over the new ones. Mapping the destination empties the cache, but only
++ * until somebody touches the line again. Nobody has a reason to touch the
++ * destination of a request that is under way, but the line at either end of
++ * a piece also holds what lies beside the piece, and that is not ours: kTLS
++ * writes the header of the next record there while this one is encrypted.
++ *
++ * So the engine writes into the memory of the caller only the cache lines
++ * that a piece fills completely. What a piece has before its first whole
++ * line (head) and after its last (tail) the engine writes into the buffer
++ * of the driver, and mtk_aes_edges_back() copies it when the packet is done.
++ *
++ * The line is that of the caches of this CPU, 32 bytes in the xRX500.
++ * dma_get_cache_alignment() would be on the safe side with the 128 bytes it
++ * has for any MIPS, and four times the bytes would be copied.
++ */
++static inline u32 mtk_aes_line(void)
++{
++	return max(cpu_dcache_line_size(), cpu_scache_line_size());
++}
++
++static inline void mtk_aes_cut(u32 start, u32 len, u32 *head, u32 *tail)
++{
++	u32 line = mtk_aes_line();
++
++	*head = min(len, -start & (line - 1));
++	*tail = (len - *head) & (line - 1);
++}
++
++/*
++ * The result descriptors that the out bytes of the result take in the list,
++ * and in *edge how many bytes of them go through the buffer. Edges that
++ * follow each other, the tail of one piece and the head of the next, share
++ * a descriptor. The engine writes whole words: when the result does not end
++ * on one, the rest of the word is written into the buffer as well. And it
++ * wants a descriptor for its verdict also when it writes nothing.
++ */
++static inline u32 mtk_aes_pad(size_t out)
++{
++	return out ? -out & (sizeof(u32) - 1) : sizeof(u32);
++}
++
++static u32 mtk_aes_dst_plan(struct scatterlist *sg, size_t out, u32 *edge)
++{
++	u32 pad = mtk_aes_pad(out), cnt = 0, e = 0, head, tail;
++	bool at_edge = false;
++
++	for (; sg && out; sg = sg_next(sg)) {
++		u32 l = min_t(size_t, sg->length, out);
++
++		mtk_aes_cut(sg->offset, l, &head, &tail);
++		if (head) {
++			cnt += !at_edge;
++			at_edge = true;
++		}
++		if (l - head - tail) {
++			cnt++;
++			at_edge = false;
++		}
++		if (tail) {
++			cnt += !at_edge;
++			at_edge = true;
++		}
++		e += head + tail;
++		out -= l;
++	}
++	if (pad)
++		cnt += !at_edge;
++	*edge = e + pad;
++
++	return cnt;
++}
++
++/*
++ * Can the engine write the result into the list of the caller? src_buf is
++ * what the buffer holds of the source when that goes through it.
++ */
++static bool mtk_aes_dst_direct(struct mtk_aes_rec *aes, struct scatterlist *sg,
++			       size_t src_buf)
++{
++	u32 off = ALIGN(src_buf, mtk_aes_line()), edge;
++
++	if (mtk_aes_dst_plan(sg, aes->out_len, &edge) > MTK_DESC_SG_MAX ||
++	    off + edge > AES_BUF_SIZE)
++		return false;
++
++	aes->edge_off = off;
++	aes->edge_len = edge;
++
++	return true;
++}
++
++/*
++ * The edges of the result, from the buffer to where they belong. An edge
++ * lies within a cache line and so within a page.
++ */
++static inline void mtk_aes_edge_back(struct scatterlist *sg, u32 at,
++				     const u8 *from, u32 n)
++{
++	u32 off = sg->offset + at;
++
++	memcpy_to_page(sg_page(sg) + (off >> PAGE_SHIFT), offset_in_page(off),
++		       from, n);
++}
++
++static void mtk_aes_edges_back(struct mtk_aes_rec *aes)
++{
++	const u8 *from = aes->buf + aes->edge_off;
++	struct scatterlist *sg = aes->real_dst;
++	size_t out = aes->out_len;
++	u32 head, tail;
++
++	for (; sg && out; sg = sg_next(sg)) {
++		u32 l = min_t(size_t, sg->length, out);
++
++		mtk_aes_cut(sg->offset, l, &head, &tail);
++		if (head)
++			mtk_aes_edge_back(sg, 0, from, head);
++		from += head;
++		if (tail)
++			mtk_aes_edge_back(sg, l - tail, from, tail);
++		from += tail;
++		out -= l;
++	}
++}
++
+ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ {
+ 	struct mtk_ring *ring = cryp->ring[aes->id];
+@@ -364,24 +494,69 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	 * mapped with the tag, and the tag is not written: pieces that hold
+ 	 * nothing but the tag are left out here.
+ 	 */
+-	for (nents = 0; nents < dlen; dsg = sg_next(dsg)) {
++	if (aes->dst.sg == &aes->aligned_sg) {
+ 		res = ring->res_next;
+-		res->hdr = MTK_DESC_BUF_LEN(sg_dma_len(dsg));
++		res->hdr = MTK_DESC_FIRST | MTK_DESC_BUF_LEN(sg_dma_len(dsg));
+ 		res->buf = mtk_w32(sg_dma_address(dsg));
+-
+-		if (nents == 0)
+-			res->hdr |= MTK_DESC_FIRST;
+-
+-		/* Shift ring buffer and check boundary */
+ 		if (++ring->res_next == ring->res_base + MTK_DESC_NUM)
+ 			ring->res_next = ring->res_base;
++		dlen = 1;
++	} else {
++		dma_addr_t edge = aes->edge_dma;
++		u32 part[3], head, tail, i;
++		bool at_edge = false;
+ 
+-		nents++;
+-		if (sg_dma_len(dsg) >= out)
+-			break;
+-		out -= sg_dma_len(dsg);
++		/*
++		 * The same walk as mtk_aes_dst_plan(), over the pieces as
++		 * the caller made them: nothing in front of this engine
++		 * joins them when they are mapped.
++		 */
++		for (dlen = 0; out; dsg = sg_next(dsg)) {
++			u32 l = min_t(size_t, dsg->length, out);
++
++			mtk_aes_cut(dsg->offset, l, &head, &tail);
++			part[0] = head;
++			part[1] = l - head - tail;
++			part[2] = tail;
++			out -= l;
++			for (i = 0; i < 3; i++) {
++				if (!part[i])
++					continue;
++				if (i != 1 && at_edge) {
++					/* goes on behind the edge before it */
++					res->hdr += MTK_DESC_BUF_LEN(part[i]);
++					edge += part[i];
++					continue;
++				}
++				res = ring->res_next;
++				res->hdr = MTK_DESC_BUF_LEN(part[i]);
++				if (i == 1) {
++					res->buf = mtk_w32(sg_dma_address(dsg) + head);
++				} else {
++					res->buf = mtk_w32(edge);
++					edge += part[i];
++				}
++				at_edge = i != 1;
++				if (!dlen++)
++					res->hdr |= MTK_DESC_FIRST;
++				if (++ring->res_next == ring->res_base + MTK_DESC_NUM)
++					ring->res_next = ring->res_base;
++			}
++		}
++		/* room for the rest of the last word */
++		head = mtk_aes_pad(aes->out_len);
++		if (head && at_edge) {
++			res->hdr += MTK_DESC_BUF_LEN(head);
++		} else if (head) {
++			res = ring->res_next;
++			res->hdr = MTK_DESC_BUF_LEN(head);
++			res->buf = mtk_w32(edge);
++			if (!dlen++)
++				res->hdr |= MTK_DESC_FIRST;
++			if (++ring->res_next == ring->res_base + MTK_DESC_NUM)
++				ring->res_next = ring->res_base;
++		}
+ 	}
+-	dlen = nents;
+ 	res->hdr |= MTK_DESC_LAST;
+ 
+ 	/* Pointer to current result descriptor */
+@@ -424,12 +599,8 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	return -EINPROGRESS;
+ }
+ 
+-static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+-			  int err)
++static void mtk_aes_unmap_sg(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ {
+-	dma_unmap_single(cryp->dev, aes->rctx->ct_dma, sizeof(aes->rctx->info),
+-			 DMA_TO_DEVICE);
+-
+ 	if (aes->src.sg == aes->dst.sg) {
+ 		dma_unmap_sg(cryp->dev, aes->src.sg, aes->src.nents,
+ 			     DMA_BIDIRECTIONAL);
+@@ -439,6 +610,18 @@ static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		dma_unmap_sg(cryp->dev, aes->src.sg, aes->src.nents,
+ 			     DMA_TO_DEVICE);
+ 	}
++}
++
++static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
++			  int err)
++{
++	dma_unmap_single(cryp->dev, aes->rctx->ct_dma, sizeof(aes->rctx->info),
++			 DMA_TO_DEVICE);
++
++	mtk_aes_unmap_sg(cryp, aes);
++	if (aes->edge_len)
++		dma_unmap_single(cryp->dev, aes->edge_dma, aes->edge_len,
++				 DMA_FROM_DEVICE);
+ 	mtk_aes_restore(aes);
+ 
+ 	/*
+@@ -455,12 +638,21 @@ static void mtk_aes_unmap(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 					     aes->buf + aes->out_skip,
+ 					     aes->out_len - aes->out_skip,
+ 					     aes->out_skip);
+-	} else if (err && (aes->flags & AES_FLAGS_GCM) &&
+-		   !(aes->flags & AES_FLAGS_ENCRYPT)) {
+-		/* Without the buffer the engine has written it there already. */
++		return;
++	}
++
++	/*
++	 * Without the buffer the engine has written most of it there
++	 * already, and the edges follow when it has written them: not after
++	 * a packet that it did not finish, they would be what an earlier
++	 * request left in the buffer.
++	 */
++	if (!err || err == -EBADMSG)
++		mtk_aes_edges_back(aes);
++	if (err && (aes->flags & AES_FLAGS_GCM) &&
++	    !(aes->flags & AES_FLAGS_ENCRYPT))
+ 		sg_zero_buffer(aes->real_dst, sg_nents(aes->real_dst),
+ 			       aes->out_len - aes->out_skip, aes->out_skip);
+-	}
+ }
+ 
+ /* A request that does not get as far as the engine. */
+@@ -511,6 +703,16 @@ static int mtk_aes_map(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 		}
+ 	}
+ 
++	if (aes->edge_len) {
++		aes->edge_dma = dma_map_single(cryp->dev,
++					       aes->buf + aes->edge_off,
++					       aes->edge_len, DMA_FROM_DEVICE);
++		if (unlikely(dma_mapping_error(cryp->dev, aes->edge_dma))) {
++			mtk_aes_unmap_sg(cryp, aes);
++			goto sg_map_err;
++		}
++	}
++
+ 	return mtk_aes_xmit(cryp, aes);
+ 
+ sg_map_err:
+@@ -601,6 +803,14 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	else
+ 		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst);
+ 
++	if (dst_aligned &&
++	    !mtk_aes_dst_direct(aes, dst, src_aligned ? 0 : len)) {
++		mtk_aes_restore_sg(src == dst ? &aes->src : &aes->dst);
++		if (src == dst)
++			src_aligned = false;
++		dst_aligned = false;
++	}
++
+ 	if (!src_aligned || !dst_aligned) {
+ 		/*
+ 		 * Padded is what the engine could not write as it is, a
+@@ -629,7 +839,8 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		sg_init_table(&aes->aligned_sg, 1);
+ 		sg_set_buf(&aes->aligned_sg, aes->buf, len + padlen);
+ 	}
+-	mtk_aes_count(cryp, len, src_aligned ? 0 : len, dst_aligned ? 0 : len,
++	mtk_aes_count(cryp, len, src_aligned ? 0 : len,
++		      dst_aligned ? aes->edge_len : len,
+ 		      src_aligned, dst_aligned);
+ 
+ 	mtk_aes_info_init(cryp, aes, len + padlen);
+@@ -1221,6 +1432,17 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		}
+ 	}
+ 
++	if (dst_aligned &&
++	    !mtk_aes_dst_direct(aes, dst, src_aligned ? 0 :
++				ALIGN(aes->total, AES_BLOCK_SIZE))) {
++		mtk_aes_restore_sg(src == dst ? &aes->src : &aes->dst);
++		if (src == dst) {
++			src_aligned = false;
++			aes->src_extra = 0;
++		}
++		dst_aligned = false;
++	}
++
+ 	if (!src_aligned || !dst_aligned) {
+ 		/*
+ 		 * The engine writes whole words and says "buffer overflow"
+@@ -1249,7 +1471,7 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 			aes->src_extra = buflen - len;
+ 	}
+ 	mtk_aes_count(cryp, len, src_aligned ? 0 : len,
+-		      dst_aligned ? 0 : aes->out_len - aes->out_skip,
++		      dst_aligned ? aes->edge_len : aes->out_len - aes->out_skip,
+ 		      src_aligned, dst_aligned);
+ 
+ 	mtk_aes_gcm_info_init(cryp, aes, len);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 0c50851b426c..77ee1debcf54 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -256,6 +256,14 @@ struct mtk_aes_rec {
+ 	 */
+ 	size_t out_len;
+ 	u32 out_skip;
++	/*
++	 * Of a result that goes to the memory of the caller the engine
++	 * writes edge_len bytes into buf at edge_off instead, from where
++	 * they are copied: see mtk_aes_cut().
++	 */
++	u32 edge_off;
++	u32 edge_len;
++	dma_addr_t edge_dma;
+ 	/*
+ 	 * GCM: bytes at the end of the source pieces that are not input:
+ 	 * room for the tag that the engine appends, or padding of the
