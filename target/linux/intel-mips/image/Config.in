@@ -1,0 +1,14 @@
+config VIGOR166_RAM_TOP_8M
+	bool "DrayTek Vigor166: leave out only the top 8 MiB of RAM (experimental)"
+	depends on TARGET_intel_mips_xrx500_DEVICE_draytek_vigor166
+	default n
+	help
+	  The device tree of the Vigor166 leaves the top 32 MiB of its 128 MiB
+	  alone: writes to some pages up there go wrong on this board. The pages
+	  that were found to fail all lie in the top 3 MiB.
+
+	  With this option the image is built from a device tree that leaves out
+	  the top 8 MiB only, which gives the system 24 MiB more. It ran on one
+	  unit for some hours of tests. Say N unless you want to help find out
+	  whether it holds: a page that fails shows as programs that crash at
+	  random.

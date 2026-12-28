@@ -49,7 +49,9 @@ define Device/draytek_vigor166
   SOC := xrx500
   # Kept n like the other boards of this target: it is not upstream.
   DEFAULT := n
-  DEVICE_DTS := draytek_vigor166
+  # CONFIG_VIGOR166_RAM_TOP_8M: the same board with a device tree that
+  # leaves out less of the memory, see image/Config.in.
+  DEVICE_DTS := draytek_vigor166$(if $(CONFIG_VIGOR166_RAM_TOP_8M),-ram-top-8m)
   # The loader unpacks either kernel, so the one with the root file system
   # inside is compressed as well. It is the image for the first
   # installation: the boot loader writes it, it runs from RAM, and

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DrayTek Vigor166 with 24 MiB more memory. Experimental: built only with
+ * CONFIG_VIGOR166_RAM_TOP_8M, see target/linux/intel-mips/image/Config.in.
+ *
+ * draytek_vigor166.dts leaves the top 32 MiB of the 128 MiB alone, as the
+ * boot loader does and as the other boards of this SoC family do for the
+ * second CPU. What goes wrong up there on this board was measured: writes
+ * are lost now and then, or land 0x200 bytes lower, on pages whose address
+ * has the bits 22 to 26 set and bit 20 or 21.
+ * A test that wrote to nothing else for five hours found such errors on nine
+ * pages between 0x27d00000 and 0x27efffff and on the last MiB, and none from
+ * 0x26000000 to 0x27cfffff.
+ *
+ * So this variant leaves out the top 8 MiB only, which keeps 5 MiB between
+ * the lowest page that failed and the memory that is used. A unit ran its
+ * tests with it for some hours. Whether that is enough for every unit and
+ * for months is not known, which is why it is not the default.
+ */
+#include "draytek_vigor166.dts"
+
+/ {
+	reserved-memory {
+		/delete-node/ bootcore@26000000;
+
+		ram-top@27800000 {
+			reg = <0x27800000 0x800000>;
+			no-map;
+		};
+	};
+};
