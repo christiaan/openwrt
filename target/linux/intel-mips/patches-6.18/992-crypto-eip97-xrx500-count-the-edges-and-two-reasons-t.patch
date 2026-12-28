@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 21:21:45 +0100
+Subject: crypto: eip97-xrx500: count the edges and two reasons to bounce
+
+Four counters more in debugfs.
+
+edge_copy_bytes and edge_pad_bytes: what of the results that the
+engine wrote into the memory of the caller went through the buffer
+all the same, the edges of the pieces, and the room behind them for
+the rest of a last word. The edges were counted in bounce_bytes so
+far; that is again what is copied for lists that go through the
+buffer as a whole.
+
+bounce_tag_split: lists that went through the buffer because the
+last piece of the text has no room for the GCM tag, which is still so
+when the tag has a piece of its own. bounce_sg_limit: lists that did
+because they have more pieces, or need more descriptors or more room
+for their edges, than a request may have.
+
+mtk_aes_edges_back() returns at once when there are no edges.
+
+Tested on a Vigor166 (GRX350) with a test build. kTLS, 62000 requests
+in its checks and its throughput test: none through the buffer, both
+new reasons 0; in the throughput test 1742475 bytes of edges and
+94561 of padding for 40534 requests. GCM lists cut at random: of 6000
+requests 198 had their destination in the buffer, all of them for the
+tag. 1389 checks, the check with a neighbour that is touched, lists
+cut at random (100000 requests), and 20000 requests each from two
+CPUs at once.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 37 ++++++++++++++------
+ drivers/crypto/eip97-xrx500/eip97-platform.c |  4 +++
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 12 +++++++
+ 3 files changed, 42 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index fbc9e701ed0a..d76d3fbde29e 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -209,7 +209,8 @@ static inline size_t mtk_aes_padlen(size_t len)
+  * goes through the bounce buffer; without it the rest of the last word is
+  * given room in the buffer, see mtk_aes_dst_plan().
+  */
+-static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
++static bool mtk_aes_check_aligned(struct mtk_cryp *cryp,
++				  struct scatterlist *sg, size_t len,
+ 				  struct mtk_aes_dma *dma, bool words)
+ {
+ 	int nents;
+@@ -219,8 +220,10 @@ static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
+ 
+ 	for (nents = 0; sg; sg = sg_next(sg), ++nents) {
+ 		/* more pieces than a request may put into the ring */
+-		if (nents >= MTK_DESC_SG_MAX)
++		if (nents >= MTK_DESC_SG_MAX) {
++			mtk_stat_inc(cryp, MTK_STAT_BOUNCE_SG_LIMIT);
+ 			return false;
++		}
+ 
+ 		if (len <= sg->length) {
+ 			/*
+@@ -402,14 +405,21 @@ static u32 mtk_aes_dst_plan(struct scatterlist *sg, size_t out, u32 *edge)
+ static bool mtk_aes_dst_direct(struct mtk_aes_rec *aes, struct scatterlist *sg,
+ 			       size_t src_buf)
+ {
+-	u32 off = ALIGN(src_buf, mtk_aes_line()), edge;
++	u32 off = ALIGN(src_buf, mtk_aes_line()), edge, pad;
+ 
+ 	if (mtk_aes_dst_plan(sg, aes->out_len, &edge) > MTK_DESC_SG_MAX ||
+-	    off + edge > AES_BUF_SIZE)
++	    off + edge > AES_BUF_SIZE) {
++		mtk_stat_inc(aes->cryp, MTK_STAT_BOUNCE_SG_LIMIT);
+ 		return false;
++	}
+ 
+ 	aes->edge_off = off;
+ 	aes->edge_len = edge;
++	if (edge) {
++		pad = mtk_aes_pad(aes->out_len);
++		mtk_stat_add(aes->cryp, MTK_STAT_EDGE_COPY_BYTES, edge - pad);
++		mtk_stat_add(aes->cryp, MTK_STAT_EDGE_PAD_BYTES, pad);
++	}
+ 
+ 	return true;
+ }
+@@ -434,6 +444,9 @@ static void mtk_aes_edges_back(struct mtk_aes_rec *aes)
+ 	size_t out = aes->out_len;
+ 	u32 head, tail;
+ 
++	if (!aes->edge_len)
++		return;
++
+ 	for (; sg && out; sg = sg_next(sg)) {
+ 		u32 l = min_t(size_t, sg->length, out);
+ 
+@@ -798,11 +811,12 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	aes->out_skip = 0;
+ 	mtk_aes_dma_init(aes, src, dst);
+ 
+-	src_aligned = mtk_aes_check_aligned(src, len, &aes->src, true);
++	src_aligned = mtk_aes_check_aligned(cryp, src, len, &aes->src, true);
+ 	if (src == dst)
+ 		dst_aligned = src_aligned;
+ 	else
+-		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst, true);
++		dst_aligned = mtk_aes_check_aligned(cryp, dst, len, &aes->dst,
++						    true);
+ 
+ 	if (dst_aligned &&
+ 	    !mtk_aes_dst_direct(aes, dst, src_aligned ? 0 : len)) {
+@@ -840,8 +854,7 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 		sg_init_table(&aes->aligned_sg, 1);
+ 		sg_set_buf(&aes->aligned_sg, aes->buf, len + padlen);
+ 	}
+-	mtk_aes_count(cryp, len, src_aligned ? 0 : len,
+-		      dst_aligned ? aes->edge_len : len,
++	mtk_aes_count(cryp, len, src_aligned ? 0 : len, dst_aligned ? 0 : len,
+ 		      src_aligned, dst_aligned);
+ 
+ 	mtk_aes_info_init(cryp, aes, len + padlen);
+@@ -1397,11 +1410,12 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	 * get at the memory of the caller directly.
+ 	 */
+ 	if (IS_ALIGNED(authsize, sizeof(u32))) {
+-		src_aligned = mtk_aes_check_aligned(src, len, &aes->src, false);
++		src_aligned = mtk_aes_check_aligned(cryp, src, len, &aes->src,
++						    false);
+ 		if (src == dst)
+ 			dst_aligned = src_aligned;
+ 		else
+-			dst_aligned = mtk_aes_check_aligned(dst,
++			dst_aligned = mtk_aes_check_aligned(cryp, dst,
+ 							    min(len, aes->out_len),
+ 							    &aes->dst, false);
+ 	}
+@@ -1426,6 +1440,7 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 			if (src == dst)
+ 				aes->src_extra = tagsz;
+ 		} else {
++			mtk_stat_inc(cryp, MTK_STAT_BOUNCE_TAG_SPLIT);
+ 			mtk_aes_restore_sg(dma);
+ 			if (src == dst)
+ 				src_aligned = false;
+@@ -1472,7 +1487,7 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 			aes->src_extra = buflen - len;
+ 	}
+ 	mtk_aes_count(cryp, len, src_aligned ? 0 : len,
+-		      dst_aligned ? aes->edge_len : aes->out_len - aes->out_skip,
++		      dst_aligned ? 0 : aes->out_len - aes->out_skip,
+ 		      src_aligned, dst_aligned);
+ 
+ 	mtk_aes_gcm_info_init(cryp, aes, len);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index abf30d747e92..f086eb6a6b01 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -501,6 +501,10 @@ static const char * const mtk_stat_names[MTK_STAT_NUM] = {
+ 	[MTK_STAT_RESETS]		= "resets",
+ 	[MTK_STAT_POLLED]		= "polled",
+ 	[MTK_STAT_POLL_MISSED]		= "poll_missed",
++	[MTK_STAT_EDGE_COPY_BYTES]	= "edge_copy_bytes",
++	[MTK_STAT_EDGE_PAD_BYTES]	= "edge_pad_bytes",
++	[MTK_STAT_BOUNCE_TAG_SPLIT]	= "bounce_tag_split",
++	[MTK_STAT_BOUNCE_SG_LIMIT]	= "bounce_sg_limit",
+ };
+ 
+ static int mtk_stat_get(void *data, u64 *val)
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 77ee1debcf54..a9ed53b2edc9 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -375,6 +375,14 @@ struct mtk_sha_rec {
+  * polled: packets whose result was taken where they were waited for, see
+  * MTK_POLL_BYTES; poll_missed: packets that were not there in time and
+  * came by their interrupt.
++ * edge_copy_bytes: what of the results that the engine wrote into the
++ * memory of the caller went through the buffer all the same, the edges of
++ * the pieces, see mtk_aes_cut(); edge_pad_bytes: the room behind them for
++ * the rest of a last word. Neither is in bounce_bytes.
++ * bounce_tag_split, bounce_sg_limit: lists that went through the buffer
++ * because the last piece of the text has no room for the GCM tag, and
++ * because they have more pieces, or need more descriptors or more room for
++ * their edges, than a request may have.
+  */
+ enum mtk_stat {
+ 	MTK_STAT_AES_REQUESTS,
+@@ -391,6 +399,10 @@ enum mtk_stat {
+ 	MTK_STAT_RESETS,
+ 	MTK_STAT_POLLED,
+ 	MTK_STAT_POLL_MISSED,
++	MTK_STAT_EDGE_COPY_BYTES,
++	MTK_STAT_EDGE_PAD_BYTES,
++	MTK_STAT_BOUNCE_TAG_SPLIT,
++	MTK_STAT_BOUNCE_SG_LIMIT,
+ 	MTK_STAT_NUM
+ };
+ 
