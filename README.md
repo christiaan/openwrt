@@ -12,13 +12,43 @@ to LuCI and `ubus`.
   or bootloader changes are required.
   [Installation and recovery notes](https://github.com/tcharp/openwrt/commit/d2322b91)
 - **DSL firmware** must be supplied separately. Extract `xcpe_fw.bin` and
-  `aca_fw.bin` from a compatible vendor image and place both in `/lib/firmware/09AA/`.
+  `aca_fw.bin` from a compatible vendor image, create `/lib/firmware/09AA/`,
+  place both there and start the line with `service vrx618-dsl start`.
 - **Hardware crypto** is available through the optional
   `kmod-crypto-hw-eip97-xrx500` package for AES, SHA-2 and HMAC-SHA-2.
 
 Development takes place on the `vigor166` branch under
 [`intel-mips/xrx500`](target/linux/intel-mips). This port is not part of
 official OpenWrt releases.
+
+## Building
+
+The tree is built like any OpenWrt tree. In `make menuconfig` choose
+
+- Target System: Intel MIPS (xRX500 / GRX500)
+- Subtarget: XRX500 (GRX350/GRX550)
+- Target Profile: DrayTek Vigor166
+- Target Images: ramdisk, which gives the image for the first installation
+
+or put these four lines into `.config` and run `make defconfig`:
+
+```
+CONFIG_TARGET_intel_mips=y
+CONFIG_TARGET_intel_mips_xrx500=y
+CONFIG_TARGET_intel_mips_xrx500_DEVICE_draytek_vigor166=y
+CONFIG_TARGET_ROOTFS_INITRAMFS=y
+```
+
+`make` then leaves two files in `bin/targets/intel-mips/xrx500/`:
+`openwrt-intel-mips-xrx500-draytek_vigor166-initramfs-kernel.bin` for the
+boot loader's TFTP server and `…-squashfs-sysupgrade.bin` for `sysupgrade`.
+LuCI and the crypto package are not part of this default; select `luci` and
+`kmod-crypto-hw-eip97-xrx500` if you want them.
+
+After a change of the configuration that touches the kernel, kernel modules
+selected or dropped for one, remove
+`build_dir/target-*/linux-intel-mips_xrx500` before the next `make`: the DSL
+drivers are built outside the kernel tree and are not rebuilt by themselves.
 
 ## Hardware crypto
 
