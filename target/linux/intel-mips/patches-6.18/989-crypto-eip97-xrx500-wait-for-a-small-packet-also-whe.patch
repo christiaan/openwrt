@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 18:56:48 +0100
+Subject: crypto: eip97-xrx500: wait for a small packet also when others are
+ queued
+
+A small packet was waited for only when no other request was queued
+behind it. With two callers or more that was seldom the case: nearly
+every packet went by its interrupt again, and all of them together
+got less done than one caller alone.
+
+Wait for every small packet. With requests queued the tasklets then
+work through the queue, each packet taken where it was started, with
+no interrupt between two of them.
+
+Tested on a Vigor166 (GRX350), requests a second summed over the
+callers, each of which waits for its one request, before and after
+(after: a test build, which carries time stamps):
+GCM 64 bytes,     2 and 4 callers: 31457 and 36094 -> 51495 and 47242
+GCM 1424 bytes,   2 and 4 callers: 32088 and 29488 -> 44330 and 40776
+SHA-256 64 bytes, 2 and 4 callers: 31467 and 36116 -> 57156 and 52256
+One caller and packets of 16384 bytes as before. In the check with
+20000 requests each from two CPUs at once, for GCM and for SHA-256,
+33 interrupts came for 80006 requests. 1387 checks, lists cut at
+random (58000 requests).
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      |  6 +++---
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 20 +++++++++++---------
+ drivers/crypto/eip97-xrx500/eip97-sha.c      |  7 +++----
+ 3 files changed, 17 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 42935eef67d6..4f40d62c7869 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -399,10 +399,10 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	mtk_cryp_watch(cryp);
+ 	/* Start DMA transfer */
+ 	/*
+-	 * A small packet that is alone in the ring is waited for here, see
+-	 * MTK_POLL_BYTES; its interrupt is kept back for that long.
++	 * A small packet is waited for here, see MTK_POLL_BYTES; its
++	 * interrupt is kept back for that long.
+ 	 */
+-	poll = aes->total <= MTK_POLL_BYTES && !READ_ONCE(aes->queue.qlen);
++	poll = aes->total <= MTK_POLL_BYTES;
+ 	if (poll)
+ 		mtk_aes_write(cryp, AIC_ENABLE_CLR(MTK_RING_AES), MTK_IRQ_RDR0);
+ 	mtk_aes_write(cryp, RDR_PREP_COUNT(aes->id), MTK_DESC_CNT(dlen));
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 8adfe88204d4..0c50851b426c 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -426,15 +426,17 @@ static inline void mtk_stat_inc(struct mtk_cryp *cryp, enum mtk_stat stat)
+ }
+ 
+ /*
+- * A packet of no more than MTK_POLL_BYTES that is alone in its ring is not
+- * left to its interrupt: who started it waits for the result and takes it.
+- * The engine needs about 2 us for a packet and 2 to 4 ns for a byte, and
+- * the way by the interrupt, the tasklet and the wake-up of a caller that
+- * has gone to sleep meanwhile costs some 20 us on this SoC. With the
+- * result taken where the caller runs, its answer is there before it
+- * sleeps. The wait ends after MTK_POLL_NS and MTK_POLL_NS_BYTE for a byte,
+- * several times what the engine needs; then the interrupt is let through
+- * again and brings the result as for any other packet.
++ * A packet of no more than MTK_POLL_BYTES is not left to its interrupt:
++ * who started it waits for the result and takes it. The engine needs
++ * about 2 us for a packet and 2 to 4 ns for a byte, and the way by the
++ * interrupt, the tasklet and the wake-up of a caller that has gone to
++ * sleep meanwhile costs some 20 us on this SoC. A caller that waits for
++ * its one request has the answer before it sleeps, and with requests
++ * queued the tasklets work through the queue without an interrupt
++ * between two of them. The wait ends after MTK_POLL_NS and
++ * MTK_POLL_NS_BYTE for a byte, several times what the engine needs; then
++ * the interrupt is let through again and brings the result as for any
++ * other packet.
+  */
+ #define MTK_POLL_BYTES		2048
+ #define MTK_POLL_NS		4000
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index cce02a1c9192..e74ca454d43e 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -265,11 +265,10 @@ static int mtk_sha_xmit(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 	spin_unlock_irqrestore(&sha->lock, flags);
+ 	mtk_cryp_watch(cryp);
+ 	/*
+-	 * Start DMA transfer. A small packet that is alone in the ring is
+-	 * waited for here, see MTK_POLL_BYTES; its interrupt is kept back
+-	 * for that long.
++	 * Start DMA transfer. A small packet is waited for here, see
++	 * MTK_POLL_BYTES; its interrupt is kept back for that long.
+ 	 */
+-	poll = len <= MTK_POLL_BYTES && !READ_ONCE(sha->queue.qlen);
++	poll = len <= MTK_POLL_BYTES;
+ 	if (poll)
+ 		mtk_sha_write(cryp, AIC_ENABLE_CLR(MTK_RING_SHA), MTK_IRQ_RDR1);
+ 	mtk_sha_write(cryp, RDR_PREP_COUNT(sha->id), MTK_DESC_CNT(1));
