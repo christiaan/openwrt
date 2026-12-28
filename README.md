@@ -20,6 +20,44 @@ Development takes place on the `vigor166` branch under
 [`intel-mips/xrx500`](target/linux/intel-mips). This port is not part of
 official OpenWrt releases.
 
+## Hardware crypto
+
+The GRX350 has an EIP-97 crypto engine. With `kmod-crypto-hw-eip97-xrx500`
+installed, the kernel uses it for AES (ECB, CBC, CTR, GCM), SHA-224 to SHA-512
+and their HMACs, and so does everything on top of the kernel crypto API, kTLS
+and MACsec for example.
+
+Throughput in Mbit/s, software → EIP-97, measured on a Vigor166 through the
+kernel crypto API, one request at a time:
+
+| Algorithm      | 64 bytes  | 1424 bytes | 16384 bytes |
+|----------------|-----------|------------|-------------|
+| `gcm(aes)`     | 25 → 45   | 46 → 735   | 47 → 1792   |
+| `ctr(aes)`     | 62 → 44   | 73 → 737   | 74 → 1803   |
+| `cbc(aes)`     | – → 44    | – → 724    | – → 1764    |
+| `sha256`       | 47 → 42   | 111 → 574  | 117 → 844   |
+| `hmac(sha256)` | 32 → 28   | 107 → 445  | 116 → 790   |
+| `sha512`       | 19 → 41   | 37 → 599   | 39 → 965    |
+| `hmac(sha512)` | 10 → 13   | 34 → 240   | 39 → 776    |
+
+With very small requests the fixed cost of a request counts for more than the
+data, and software is faster for some algorithms. This build has no software
+`cbc(aes)` to compare with.
+
+kTLS, in Mbit/s through a TCP connection from a PC on the LAN port, single
+runs. These numbers include TCP and the test program, and TCP alone reaches
+140 Mbit/s on this CPU:
+
+| Record layer                                   | Software | EIP-97 |
+|------------------------------------------------|----------|--------|
+| TLS 1.3 AES-128-GCM, echo, 16 KiB records      | 16       | 60     |
+| TLS 1.3 AES-128-GCM, echo, 1424-byte records   | 14       | 55     |
+| TLS 1.3 AES-128-GCM, `sendfile`                | 29       | 88     |
+| TLS 1.3 AES-256-GCM, `sendfile`                | 25       | 100    |
+| TLS 1.2 AES-128-GCM, `sendfile`                | 30       | 85     |
+
+MACsec and IPsec have not been measured.
+
 ## Acknowledgements
 
 Special thanks to [grische](https://github.com/grische) for the
