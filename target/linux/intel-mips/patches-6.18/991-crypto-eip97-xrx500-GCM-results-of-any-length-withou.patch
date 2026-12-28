@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 20:01:00 +0100
+Subject: crypto: eip97-xrx500: GCM: results of any length without the bounce
+ buffer
+
+The engine writes whole words and gives a packet up with "buffer
+overflow" when the last one does not fit. So a GCM request whose
+length was not a number of words went through the bounce buffer,
+source and destination. The records of kTLS seldom are a number of
+words long: in its throughput test 6 of 40533 requests got at the
+memory of the caller, and 668 MB were copied for 150 MB of data.
+
+The end of a result is written into the buffer of the driver now
+unless it ends on a cache line, and the rest of the last word gets
+its room there, in the last descriptor or in one of its own. The
+source needs nothing: the engine reads what the token says. With that
+the length of a GCM request no longer decides whether it is copied.
+The other modes stay as they are.
+
+Tested on a Vigor166 (GRX350). kTLS, a test build before and after,
+Mbit/s in each direction for the echo, 40 MiB in records of 16384
+bytes and 10 MiB in records of 1424 bytes, and a file of 6 MiB with
+sendfile:
+
+                         16384      1424    sendfile
+TLS 1.3 AES-128-GCM   61 -> 78   57 -> 60   93 -> 89
+TLS 1.3 AES-256-GCM   61 -> 76   47 -> 53   97 -> 100
+TLS 1.2 AES-128-GCM   70 -> 90   55 -> 70  100 -> 105
+
+One run each; sendfile varies by that much from run to run. All 40533
+requests got at the memory of the caller, 1.8 MB were copied. The
+kTLS checks (TLS 1.2 and 1.3, echo and sendfile, records that were
+tampered with), 1389 checks, the check with a neighbour that is
+touched also with requests of 8001 and of 4099 bytes, GCM lists cut
+at random with totals of any length (24000 requests), and 20000
+requests each from two CPUs at once.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 82d7390e1450..fbc9e701ed0a 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -205,15 +205,16 @@ static inline size_t mtk_aes_padlen(size_t len)
+  * Can the engine work on the list as it is? It reads and writes pieces of
+  * any length, wherever they begin. But it writes whole words, and when the
+  * last one does not fit into the destination it gives the packet up with
+- * "buffer overflow": a total that is not a number of words goes through the
+- * bounce buffer.
++ * "buffer overflow". With words set, a total that is not a number of words
++ * goes through the bounce buffer; without it the rest of the last word is
++ * given room in the buffer, see mtk_aes_dst_plan().
+  */
+ static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
+-				  struct mtk_aes_dma *dma)
++				  struct mtk_aes_dma *dma, bool words)
+ {
+ 	int nents;
+ 
+-	if (!IS_ALIGNED(len, sizeof(u32)))
++	if (words && !IS_ALIGNED(len, sizeof(u32)))
+ 		return false;
+ 
+ 	for (nents = 0; sg; sg = sg_next(sg), ++nents) {
+@@ -797,11 +798,11 @@ static int mtk_aes_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	aes->out_skip = 0;
+ 	mtk_aes_dma_init(aes, src, dst);
+ 
+-	src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
++	src_aligned = mtk_aes_check_aligned(src, len, &aes->src, true);
+ 	if (src == dst)
+ 		dst_aligned = src_aligned;
+ 	else
+-		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst);
++		dst_aligned = mtk_aes_check_aligned(dst, len, &aes->dst, true);
+ 
+ 	if (dst_aligned &&
+ 	    !mtk_aes_dst_direct(aes, dst, src_aligned ? 0 : len)) {
+@@ -1396,13 +1397,13 @@ static int mtk_aes_gcm_dma(struct mtk_cryp *cryp, struct mtk_aes_rec *aes,
+ 	 * get at the memory of the caller directly.
+ 	 */
+ 	if (IS_ALIGNED(authsize, sizeof(u32))) {
+-		src_aligned = mtk_aes_check_aligned(src, len, &aes->src);
++		src_aligned = mtk_aes_check_aligned(src, len, &aes->src, false);
+ 		if (src == dst)
+ 			dst_aligned = src_aligned;
+ 		else
+ 			dst_aligned = mtk_aes_check_aligned(dst,
+ 							    min(len, aes->out_len),
+-							    &aes->dst);
++							    &aes->dst, false);
+ 	}
+ 
+ 	/*
