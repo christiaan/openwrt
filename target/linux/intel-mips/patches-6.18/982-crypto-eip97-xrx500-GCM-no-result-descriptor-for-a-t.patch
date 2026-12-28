@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 11:45:15 +0100
+Subject: crypto: eip97-xrx500: GCM: no result descriptor for a tag that is not
+ written
+
+A request that is decrypted in place has one list for source and
+destination, mapped once, with the tag at its end. The engine was
+given a result descriptor for every piece of that list. It does not
+write the tag, so it does not use the descriptors of pieces that hold
+nothing but the tag, and what it has to say about the packet, a tag
+that does not match among it, goes into the last descriptor it did
+use. mtk_aes_done_task() looks into the last one that was prepared,
+and found there what an earlier packet had left: a tag that did not
+match went unnoticed, and now and then a good packet was refused with
+-EBADMSG.
+
+Prepare result descriptors for no more than the engine writes.
+
+It takes a list whose pieces are all whole blocks, or the request goes
+through the bounce buffer and has one descriptor; and a piece that
+begins where the tag begins, or behind that.
+
+Tested on a Vigor166 (GRX350). GCM in place, associated data and text
+in one piece of 256 bytes, the 16 bytes of the tag in a second one,
+the tag good and with one bit changed in turn: before, 4 of 4 changed
+tags were accepted. Lists cut at random into whole blocks, 3000
+requests: before, 73 of 369 changed tags accepted and 13 of 1075 good
+packets refused. With this patch none of either. 1385 checks.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index cf94ffcc6ab1..62a518905614 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -322,6 +322,7 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	struct mtk_desc *cmd = NULL, *res = NULL;
+ 	struct scatterlist *ssg = aes->src.sg, *dsg = aes->dst.sg;
+ 	u32 slen = aes->src.sg_len, dlen = aes->dst.sg_len;
++	size_t out = aes->out_len;
+ 	unsigned long flags;
+ 	int nents;
+ 
+@@ -352,8 +353,16 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 		cmd->hdr -= MTK_DESC_BUF_LEN(aes->src_extra);
+ 	cmd->hdr |= MTK_DESC_LAST;
+ 
+-	/* Prepare result descriptors */
+-	for (nents = 0; nents < dlen; ++nents, dsg = sg_next(dsg)) {
++	/*
++	 * Prepare result descriptors, and no more of them than the engine
++	 * writes to. It puts what it has to say about the packet, a tag
++	 * that does not match among it, into the last descriptor it used.
++	 * That has to be the last one it was given, which is where
++	 * mtk_aes_done_task() looks. A list that is decrypted in place is
++	 * mapped with the tag, and the tag is not written: pieces that hold
++	 * nothing but the tag are left out here.
++	 */
++	for (nents = 0; nents < dlen; dsg = sg_next(dsg)) {
+ 		res = ring->res_next;
+ 		res->hdr = MTK_DESC_BUF_LEN(sg_dma_len(dsg));
+ 		res->buf = mtk_w32(sg_dma_address(dsg));
+@@ -364,7 +373,13 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 		/* Shift ring buffer and check boundary */
+ 		if (++ring->res_next == ring->res_base + MTK_DESC_NUM)
+ 			ring->res_next = ring->res_base;
++
++		nents++;
++		if (sg_dma_len(dsg) >= out)
++			break;
++		out -= sg_dma_len(dsg);
+ 	}
++	dlen = nents;
+ 	res->hdr |= MTK_DESC_LAST;
+ 
+ 	/* Pointer to current result descriptor */
