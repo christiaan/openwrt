@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 15:21:40 +0100
+Subject: crypto: eip97-xrx500: wait for the result of a small packet
+
+A request took at least 30 us, however small it was, and the engine
+needs about 2 us for a packet of 64 bytes. Measured with time stamps in
+a test build, a GCM request of 64 bytes whose caller waits for it:
+1 us in the queue, 6 us for the set-up, 5 us until the interrupt, 3 us
+from the interrupt to the tasklet, 1 us to the callback, and 18 us
+until the caller, which had gone to sleep, is awake and calls again.
+With the caller on the CPU that takes the interrupts it was 48 us.
+
+A packet of no more than 2048 bytes that is alone in its ring is now
+waited for where it was started: its interrupt is masked in the ring
+controller, the count of the result ring is read until the packet is
+there, and the result is taken as the interrupt handler takes it. The
+tasklet then runs on the CPU of the caller before the call returns,
+and a caller that waits finds its answer without going to sleep. The
+wait ends after 4 us and 10 ns for a byte, several times what the
+engine needs; then the interrupt is let through and brings the result
+as for any other packet. Larger packets, and packets with others in
+the queue behind them, go the way they went. Two counters in debugfs:
+polled and poll_missed.
+
+Tested on a Vigor166 (GRX350), requests a second, one request at a
+time, from a thread on the CPU that takes the interrupts and on one
+of the other core, before and after:
+GCM 64 bytes     22763 and 33233   ->   70682 and 71809
+GCM 1424 bytes   21680 and 30451   ->   55805 and 56333
+SHA-256 64 bytes, other core: 31734 -> 83674; 1424 bytes: 25310 ->
+50045. HMAC-SHA-256 64 bytes: 26897 -> 55421. GCM 4096 and 16384
+bytes as before. With 32 requests handed in at once, GCM 64 bytes:
+70146 -> 73197. The values after are from the test build, which
+carries the time stamps. About one packet in a thousand was not there
+in time. No interrupt came for a packet that was taken by waiting.
+1387 checks, lists cut at random (58000 requests), and 20000 requests
+each from two CPUs at once for GCM and for SHA-256.
+
+Not measured: callers in a softirq, where the tasklet runs when they
+are done.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 25 ++++++++++++--
+ drivers/crypto/eip97-xrx500/eip97-platform.c |  2 ++
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 34 ++++++++++++++++++++
+ drivers/crypto/eip97-xrx500/eip97-sha.c      | 25 +++++++++++++-
+ 4 files changed, 83 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 29255c1561d7..42935eef67d6 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -311,6 +311,8 @@ static inline int mtk_aes_complete(struct mtk_cryp *cryp,
+ 	return err;
+ }
+ 
++static bool mtk_aes_take_result(struct mtk_aes_rec *aes);
++
+ /*
+  * Write descriptors for processing. This will configure the engine, load
+  * the transform information and then start the packet processing.
+@@ -323,6 +325,7 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	u32 slen = aes->src.sg_len, dlen = aes->dst.sg_len;
+ 	size_t out = aes->out_len;
+ 	unsigned long flags;
++	bool poll;
+ 	int nents;
+ 
+ 	/* Write command descriptors */
+@@ -395,8 +398,28 @@ static int mtk_aes_xmit(struct mtk_cryp *cryp, struct mtk_aes_rec *aes)
+ 	spin_unlock_irqrestore(&aes->lock, flags);
+ 	mtk_cryp_watch(cryp);
+ 	/* Start DMA transfer */
++	/*
++	 * A small packet that is alone in the ring is waited for here, see
++	 * MTK_POLL_BYTES; its interrupt is kept back for that long.
++	 */
++	poll = aes->total <= MTK_POLL_BYTES && !READ_ONCE(aes->queue.qlen);
++	if (poll)
++		mtk_aes_write(cryp, AIC_ENABLE_CLR(MTK_RING_AES), MTK_IRQ_RDR0);
+ 	mtk_aes_write(cryp, RDR_PREP_COUNT(aes->id), MTK_DESC_CNT(dlen));
+ 	mtk_aes_write(cryp, CDR_PREP_COUNT(aes->id), MTK_DESC_CNT(slen));
++	if (poll) {
++		bool taken = false;
++
++		if (mtk_poll_result(cryp, aes->id, aes->total)) {
++			spin_lock_irqsave(&aes->lock, flags);
++			taken = mtk_aes_take_result(aes);
++			spin_unlock_irqrestore(&aes->lock, flags);
++		}
++		mtk_stat_inc(cryp, taken ? MTK_STAT_POLLED :
++					   MTK_STAT_POLL_MISSED);
++		/* a packet that was not there in time comes by its interrupt */
++		mtk_aes_write(cryp, AIC_ENABLE_SET(MTK_RING_AES), MTK_IRQ_RDR0);
++	}
+ 
+ 	return -EINPROGRESS;
+ }
+@@ -696,8 +719,6 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+  * if the interrupt had come.
+  */
+ 
+-static bool mtk_aes_take_result(struct mtk_aes_rec *aes);
+-
+ bool mtk_aes_busy(struct mtk_cryp *cryp)
+ {
+ 	struct mtk_aes_rec *aes = cryp->aes[0];
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index 88febf230e9b..abf30d747e92 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -499,6 +499,8 @@ static const char * const mtk_stat_names[MTK_STAT_NUM] = {
+ 	[MTK_STAT_INTERRUPTS]		= "interrupts",
+ 	[MTK_STAT_TIMEOUTS]		= "timeouts",
+ 	[MTK_STAT_RESETS]		= "resets",
++	[MTK_STAT_POLLED]		= "polled",
++	[MTK_STAT_POLL_MISSED]		= "poll_missed",
+ };
+ 
+ static int mtk_stat_get(void *data, u64 *val)
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index c28a8b5dd2d6..8adfe88204d4 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -22,6 +22,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/scatterlist.h>
+ #include <linux/sizes.h>
+ #include <linux/workqueue.h>
+@@ -363,6 +364,9 @@ struct mtk_sha_rec {
+  * queue_max_depth: the most requests that waited behind the one in work.
+  * interrupts: those of the two rings. timeouts: requests answered with
+  * -ETIMEDOUT. resets: the times the engine was started afresh.
++ * polled: packets whose result was taken where they were waited for, see
++ * MTK_POLL_BYTES; poll_missed: packets that were not there in time and
++ * came by their interrupt.
+  */
+ enum mtk_stat {
+ 	MTK_STAT_AES_REQUESTS,
+@@ -377,6 +381,8 @@ enum mtk_stat {
+ 	MTK_STAT_INTERRUPTS,
+ 	MTK_STAT_TIMEOUTS,
+ 	MTK_STAT_RESETS,
++	MTK_STAT_POLLED,
++	MTK_STAT_POLL_MISSED,
+ 	MTK_STAT_NUM
+ };
+ 
+@@ -419,6 +425,34 @@ static inline void mtk_stat_inc(struct mtk_cryp *cryp, enum mtk_stat stat)
+ 	atomic64_inc(&cryp->stat[stat]);
+ }
+ 
++/*
++ * A packet of no more than MTK_POLL_BYTES that is alone in its ring is not
++ * left to its interrupt: who started it waits for the result and takes it.
++ * The engine needs about 2 us for a packet and 2 to 4 ns for a byte, and
++ * the way by the interrupt, the tasklet and the wake-up of a caller that
++ * has gone to sleep meanwhile costs some 20 us on this SoC. With the
++ * result taken where the caller runs, its answer is there before it
++ * sleeps. The wait ends after MTK_POLL_NS and MTK_POLL_NS_BYTE for a byte,
++ * several times what the engine needs; then the interrupt is let through
++ * again and brings the result as for any other packet.
++ */
++#define MTK_POLL_BYTES		2048
++#define MTK_POLL_NS		4000
++#define MTK_POLL_NS_BYTE	10
++
++/* True when the engine has a packet done in the result ring. */
++static inline bool mtk_poll_result(struct mtk_cryp *cryp, int ring, size_t len)
++{
++	u64 end = ktime_get_ns() + MTK_POLL_NS + len * MTK_POLL_NS_BYTE;
++
++	do {
++		if (readl(cryp->base + RDR_PROC_COUNT(ring)) & MTK_PROC_PKT_MSK)
++			return true;
++	} while (ktime_get_ns() < end);
++
++	return false;
++}
++
+ /* The largest value seen. */
+ static inline void mtk_stat_max(struct mtk_cryp *cryp, enum mtk_stat stat,
+ 				u64 n)
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index 8c0217b4ec0a..cce02a1c9192 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -195,6 +195,8 @@ static struct mtk_cryp *mtk_sha_find_dev(struct mtk_sha_ctx *tctx)
+ 	return cryp;
+ }
+ 
++static bool mtk_sha_take_result(struct mtk_sha_rec *sha);
++
+ /* Hand one piece in sha->buf to the engine. */
+ static int mtk_sha_xmit(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 			size_t len)
+@@ -206,6 +208,7 @@ static int mtk_sha_xmit(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 	struct mtk_sha_info *info = sha->info;
+ 	struct mtk_desc *cmd, *res;
+ 	unsigned long flags;
++	bool poll;
+ 
+ 	info->tfm[0] = SHA_TFM_HASH | SHA_TFM_SIZE(words) |
+ 		       SHA_TFM_PRECOMPUTED |
+@@ -261,9 +264,29 @@ static int mtk_sha_xmit(struct mtk_cryp *cryp, struct mtk_sha_rec *sha,
+ 	sha->deadline = jiffies + MTK_REQ_TIMEOUT;
+ 	spin_unlock_irqrestore(&sha->lock, flags);
+ 	mtk_cryp_watch(cryp);
+-	/* Start DMA transfer */
++	/*
++	 * Start DMA transfer. A small packet that is alone in the ring is
++	 * waited for here, see MTK_POLL_BYTES; its interrupt is kept back
++	 * for that long.
++	 */
++	poll = len <= MTK_POLL_BYTES && !READ_ONCE(sha->queue.qlen);
++	if (poll)
++		mtk_sha_write(cryp, AIC_ENABLE_CLR(MTK_RING_SHA), MTK_IRQ_RDR1);
+ 	mtk_sha_write(cryp, RDR_PREP_COUNT(sha->id), MTK_DESC_CNT(1));
+ 	mtk_sha_write(cryp, CDR_PREP_COUNT(sha->id), MTK_DESC_CNT(1));
++	if (poll) {
++		bool taken = false;
++
++		if (mtk_poll_result(cryp, sha->id, len)) {
++			spin_lock_irqsave(&sha->lock, flags);
++			taken = mtk_sha_take_result(sha);
++			spin_unlock_irqrestore(&sha->lock, flags);
++		}
++		mtk_stat_inc(cryp, taken ? MTK_STAT_POLLED :
++					   MTK_STAT_POLL_MISSED);
++		/* a packet that was not there in time comes by its interrupt */
++		mtk_sha_write(cryp, AIC_ENABLE_SET(MTK_RING_SHA), MTK_IRQ_RDR1);
++	}
+ 
+ 	return -EINPROGRESS;
+ }
