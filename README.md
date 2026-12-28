@@ -30,4 +30,4 @@ to the GRX350 and GRX550 for AVM FRITZ!Box devices.
 The DSL stack uses [RolandoMagico’s VRX618/VRX619 kernel drivers](https://github.com/RolandoMagico/vrx619-dsl),
 based on AVM’s GPL release for the FRITZ!Box 7590 AX. The VRX518 driver
 headers and OpenWrt’s [VRX518 DSL control script](https://github.com/openwrt/openwrt/blob/main/package/network/config/ltq-vdsl-vr11-app/files/dsl_control)
-helped us interpret firmware messages and configure the line in `vrx618d`.
+helped to interpret firmware messages and configure the line in `vrx618d`.
