@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 22:34:30 +0100
+Subject: crypto: eip97-xrx500: keep the counters for each CPU
+
+The counters were atomic64_t. A 32-bit kernel has no atomic 64-bit
+variable (CONFIG_GENERIC_ATOMIC64): each access takes a spinlock with
+the interrupts off, also the read for queue_max_depth, and a small
+request counts five to seven times. Measured with the counters
+compiled out, they cost 0.9 to 1.6 us of a request, 7 to 10 % of the
+throughput of small requests.
+
+Keep them for each CPU. A CPU adds to its own with this_cpu_add(),
+which does no more than keep the interrupts off. They are added up
+when they are read, and as a 32-bit kernel does not read 64 bits in
+one piece either, each CPU is called to read its own. A counter is
+set by noting what to take off the sum, so no CPU writes to the
+counters of another. queue_max_depth is not a sum and becomes an
+atomic_t of its own. u64_stats_sync, the usual way, was tried first
+and gained half as much: on this CPU its sequence counter costs two
+sync instructions for each count.
+
+Tested on a Vigor166 (GRX350), the driver built as it is in the tree,
+before and after and with the counters compiled out, loaded in turns
+on one boot, the mean of four runs, requests a second, one request at
+a time:
+
+GCM 64 bytes         83239 -> 86393   (without counters 89598)
+GCM 1424 bytes       56963 -> 60399   (60920)
+CBC 64 bytes         79782 -> 83150   (84820)
+SHA-256 64 bytes     82087 -> 85828   (90002)
+HMAC-SHA-256 64 b.   54857 -> 57060   (59010)
+
+With two callers GCM 64 bytes 57034 -> 58933, with four as before.
+The sums are exact: with four threads on four CPUs, 42544 requests
+counted by the callers and by aes_requests. Setting a counter to 0
+and to another value, 1390 checks.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      |  2 +-
+ drivers/crypto/eip97-xrx500/eip97-platform.c | 80 +++++++++++++++++++-
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 45 ++++++++---
+ drivers/crypto/eip97-xrx500/eip97-sha.c      |  2 +-
+ 4 files changed, 114 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 650d3b409dd2..6b655a329956 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -890,7 +890,7 @@ static int mtk_aes_handle_queue(struct mtk_cryp *cryp, u8 id,
+ 	 * set-up. So one at a time.
+ 	 */
+ 	if ((aes->flags & AES_FLAGS_BUSY) || aes->hold || aes->starting) {
+-		mtk_stat_max(cryp, MTK_STAT_QUEUE_MAX_DEPTH, aes->queue.qlen);
++		mtk_stat_max(cryp, aes->queue.qlen);
+ 		spin_unlock_irqrestore(&aes->lock, flags);
+ 		return ret;
+ 	}
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index f086eb6a6b01..a6ce952afe2d 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/cpu.h>
+ #include <linux/debugfs.h>
+ #include <linux/init.h>
+ #include <linux/iopoll.h>
+@@ -14,6 +15,7 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/smp.h>
+ #include "eip97-platform.h"
+ 
+ #define MTK_BURST_SIZE_MSK		GENMASK(7, 4)
+@@ -507,28 +509,94 @@ static const char * const mtk_stat_names[MTK_STAT_NUM] = {
+ 	[MTK_STAT_BOUNCE_SG_LIMIT]	= "bounce_sg_limit",
+ };
+ 
++struct mtk_stat_read {
++	struct mtk_cryp *cryp;
++	enum mtk_stat nr;
++	u64 sum;
++};
++
++static void mtk_stat_read_cpu(void *data)
++{
++	struct mtk_stat_read *r = data;
++
++	r->sum += this_cpu_ptr(r->cryp->stats)->v[r->nr];
++}
++
++/*
++ * A 32-bit kernel does not read a counter in one piece. So each CPU reads
++ * its own, called for it one after the other, with its interrupts off as
++ * when it adds to it.
++ */
++static u64 mtk_stat_sum(struct mtk_cryp *cryp, enum mtk_stat nr)
++{
++	struct mtk_stat_read r = { .cryp = cryp, .nr = nr };
++	int cpu;
++
++	cpus_read_lock();
++	for_each_possible_cpu(cpu)
++		if (!cpu_online(cpu) ||
++		    smp_call_function_single(cpu, mtk_stat_read_cpu, &r, 1))
++			r.sum += per_cpu_ptr(cryp->stats, cpu)->v[nr];
++	cpus_read_unlock();
++
++	return r.sum;
++}
++
+ static int mtk_stat_get(void *data, u64 *val)
+ {
+-	*val = atomic64_read(data);
++	const struct mtk_stat_file *f = data;
++	struct mtk_cryp *cryp = f->cryp;
++
++	if (f->nr == MTK_STAT_QUEUE_MAX_DEPTH) {
++		*val = atomic_read(&cryp->queue_max_depth);
++		return 0;
++	}
++	mutex_lock(&cryp->stat_lock);
++	*val = mtk_stat_sum(cryp, f->nr) - cryp->stat_base[f->nr];
++	mutex_unlock(&cryp->stat_lock);
++
+ 	return 0;
+ }
+ 
+ static int mtk_stat_set(void *data, u64 val)
+ {
+-	atomic64_set(data, val);
++	const struct mtk_stat_file *f = data;
++	struct mtk_cryp *cryp = f->cryp;
++
++	if (f->nr == MTK_STAT_QUEUE_MAX_DEPTH) {
++		atomic_set(&cryp->queue_max_depth, val);
++		return 0;
++	}
++	mutex_lock(&cryp->stat_lock);
++	cryp->stat_base[f->nr] = mtk_stat_sum(cryp, f->nr) - val;
++	mutex_unlock(&cryp->stat_lock);
++
+ 	return 0;
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(mtk_stat_fops, mtk_stat_get, mtk_stat_set, "%llu\n");
+ 
++static int mtk_stat_init(struct mtk_cryp *cryp, struct device *dev)
++{
++	cryp->stats = devm_alloc_percpu(dev, struct mtk_stats);
++	if (!cryp->stats)
++		return -ENOMEM;
++	mutex_init(&cryp->stat_lock);
++
++	return 0;
++}
++
+ static void mtk_debugfs_init(struct mtk_cryp *cryp)
+ {
+ 	int i;
+ 
+ 	cryp->debugfs = debugfs_create_dir("eip97", NULL);
+-	for (i = 0; i < MTK_STAT_NUM; i++)
++	for (i = 0; i < MTK_STAT_NUM; i++) {
++		cryp->stat_file[i].cryp = cryp;
++		cryp->stat_file[i].nr = i;
+ 		debugfs_create_file_unsafe(mtk_stat_names[i], 0644,
+-					   cryp->debugfs, &cryp->stat[i],
++					   cryp->debugfs, &cryp->stat_file[i],
+ 					   &mtk_stat_fops);
++	}
+ }
+ 
+ static int mtk_cryp_restart(struct mtk_cryp *cryp)
+@@ -655,6 +723,10 @@ static int mtk_crypto_probe(struct platform_device *pdev)
+ 	if (!cryp)
+ 		return -ENOMEM;
+ 
++	err = mtk_stat_init(cryp, &pdev->dev);
++	if (err)
++		return err;
++
+ 	cryp->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(cryp->base))
+ 		return PTR_ERR(cryp->base);
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 22eb6373d64a..2b0e7d094f85 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -23,6 +23,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/percpu.h>
+ #include <linux/scatterlist.h>
+ #include <linux/sizes.h>
+ #include <linux/workqueue.h>
+@@ -409,6 +411,24 @@ enum mtk_stat {
+ 	MTK_STAT_NUM
+ };
+ 
++/*
++ * The counters are kept for each CPU and added up when they are read. A
++ * 32-bit kernel has no atomic 64-bit variable and takes a lock for each
++ * access to one, and a small request counts five to seven times. A CPU
++ * adds to its own counters with its interrupts off, and reads them so:
++ * see mtk_stat_sum(). queue_max_depth is not a sum and has a variable of
++ * its own.
++ */
++struct mtk_stats {
++	u64 v[MTK_STAT_NUM];
++};
++
++/* a counter in debugfs */
++struct mtk_stat_file {
++	struct mtk_cryp *cryp;
++	enum mtk_stat nr;
++};
++
+ struct mtk_cryp {
+ 	void __iomem *base;
+ 	struct device *dev;
+@@ -433,19 +453,28 @@ struct mtk_cryp {
+ 	bool failed;
+ 	bool stopping;
+ 
+-	atomic64_t stat[MTK_STAT_NUM];
++	struct mtk_stats __percpu *stats;
++	atomic_t queue_max_depth;
++	/*
++	 * What is taken off the sum of a counter when it is read: a counter
++	 * is set by setting this, and the CPUs keep theirs to themselves.
++	 */
++	u64 stat_base[MTK_STAT_NUM];
++	struct mutex stat_lock;
++	struct mtk_stat_file stat_file[MTK_STAT_NUM];
+ 	struct dentry *debugfs;
+ };
+ 
++/* Counted from every context, the interrupt handlers among them. */
+ static inline void mtk_stat_add(struct mtk_cryp *cryp, enum mtk_stat stat,
+ 				u64 n)
+ {
+-	atomic64_add(n, &cryp->stat[stat]);
++	this_cpu_add(cryp->stats->v[stat], n);
+ }
+ 
+ static inline void mtk_stat_inc(struct mtk_cryp *cryp, enum mtk_stat stat)
+ {
+-	atomic64_inc(&cryp->stat[stat]);
++	mtk_stat_add(cryp, stat, 1);
+ }
+ 
+ /*
+@@ -478,14 +507,12 @@ static inline bool mtk_poll_result(struct mtk_cryp *cryp, int ring, size_t len)
+ 	return false;
+ }
+ 
+-/* The largest value seen. */
+-static inline void mtk_stat_max(struct mtk_cryp *cryp, enum mtk_stat stat,
+-				u64 n)
++/* The one maximum among the counters, queue_max_depth. */
++static inline void mtk_stat_max(struct mtk_cryp *cryp, unsigned int n)
+ {
+-	atomic64_t *v = &cryp->stat[stat];
+-	s64 old = atomic64_read(v);
++	int old = atomic_read(&cryp->queue_max_depth);
+ 
+-	while (n > (u64)old && !atomic64_try_cmpxchg(v, &old, n))
++	while (n > old && !atomic_try_cmpxchg(&cryp->queue_max_depth, &old, n))
+ 		;
+ }
+ 
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index e74ca454d43e..6b378347790a 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -450,7 +450,7 @@ static int mtk_sha_handle_queue(struct mtk_cryp *cryp, struct ahash_request *req
+ 
+ 	/* starting: one request is set up at a time, see mtk_aes_handle_queue() */
+ 	if ((SHA_FLAGS_BUSY & sha->flags) || sha->hold || sha->starting) {
+-		mtk_stat_max(cryp, MTK_STAT_QUEUE_MAX_DEPTH, sha->queue.qlen);
++		mtk_stat_max(cryp, sha->queue.qlen);
+ 		spin_unlock_irqrestore(&sha->lock, flags);
+ 		return ret;
+ 	}
