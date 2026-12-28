@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Mon, 28 Dec 2026 12:04:35 +0100
+Subject: crypto: eip97-xrx500: AES: lists of pieces of any length go to the
+ engine as they are
+
+A request went to the engine as its caller has it in memory only when
+every piece of its lists was a number of blocks and began on a word.
+Everything else was copied into the bounce buffer and back. The rule
+came with the MediaTek driver. For an AEAD the associated data count,
+so about every request of a protocol was copied: rfc4106 alone puts a
+piece of 8 or 12 bytes in front.
+
+What the engine needs was measured. It reads and writes pieces of any
+length, wherever they begin. It writes whole words, and when the last
+one does not fit into the destination it gives the packet up with
+"buffer overflow", bit 21 of the result descriptor, and writes nothing
+beside the destination. So what still goes through the bounce buffer
+is a total that is not a number of words.
+
+Tested on a Vigor166 (GRX350). Each request once from one piece and
+once from a list cut at random, up to 8 pieces with guard bytes
+between them, in place and with a destination of its own, lengths up
+to 8192, ECB, CBC, CTR and GCM, for GCM every fourth packet to be
+decrypted with a changed tag: pieces of whole blocks, of whole words,
+of any length, beginning anywhere, totals of blocks and of words,
+54000 requests: all results equal, all changed tags refused, no guard
+byte touched, and by the counters 98% of the packets or more not
+copied. With totals of any length, 12000 requests, three in four
+copied: the same.
+GCM with 20 bytes of associated data in a piece of their own and the
+text in a second one that does not begin on a word, three runs each:
+1424 bytes of text 163 to 183 Mbit/s before and 306 to 310 after,
+16384 bytes 431 to 447 and 1625 to 1662. 1385 checks.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c | 18 ++++++++----------
+ 1 file changed, 8 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 0d2f2c07724f..c78c535a2403 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -201,26 +201,27 @@ static inline size_t mtk_aes_padlen(size_t len)
+ 	return len ? AES_BLOCK_SIZE - len : 0;
+ }
+ 
++/*
++ * Can the engine work on the list as it is? It reads and writes pieces of
++ * any length, wherever they begin. But it writes whole words, and when the
++ * last one does not fit into the destination it gives the packet up with
++ * "buffer overflow": a total that is not a number of words goes through the
++ * bounce buffer.
++ */
+ static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
+ 				  struct mtk_aes_dma *dma)
+ {
+ 	int nents;
+ 
+-	if (!IS_ALIGNED(len, AES_BLOCK_SIZE))
++	if (!IS_ALIGNED(len, sizeof(u32)))
+ 		return false;
+ 
+ 	for (nents = 0; sg; sg = sg_next(sg), ++nents) {
+-		if (!IS_ALIGNED(sg->offset, sizeof(u32)))
+-			return false;
+-
+ 		/* more pieces than a request may put into the ring */
+ 		if (nents >= MTK_DESC_SG_MAX)
+ 			return false;
+ 
+ 		if (len <= sg->length) {
+-			if (!IS_ALIGNED(len, AES_BLOCK_SIZE))
+-				return false;
+-
+ 			/*
+ 			 * The one place where the list of the caller is
+ 			 * changed, and it is noted which entry and by how
+@@ -233,9 +234,6 @@ static bool mtk_aes_check_aligned(struct scatterlist *sg, size_t len,
+ 			return true;
+ 		}
+ 
+-		if (!IS_ALIGNED(sg->length, AES_BLOCK_SIZE))
+-			return false;
+-
+ 		len -= sg->length;
+ 	}
+ 
