@@ -29,6 +29,24 @@ dmesg | grep ramtop-test
 the source has the other modes. `ramtop-test-b.ko`, `-c.ko` and `-d.ko` are
 the same test under other names, for several CPUs at once.
 
+## Cached and uncached
+
+A MIPS kernel sees the RAM through two fixed windows. kseg0 goes through the
+caches of the CPU, kseg1 goes around them, and both show the same memory, on
+this SoC from physical 0x20000000 on. The module uses that to tell where a
+write gets lost:
+
+- `mode=0` writes and reads through kseg0, the way every program does. User
+  space has no way around the cache, which is why this is a kernel module.
+- `mode=1` does the same through kseg1, word by word straight to the RAM.
+- `mode=2` writes through the cache, pushes the lines out of it and then
+  looks at the RAM through kseg1.
+
+On the Vigor166 only the writes through the cache fail, and what is wrong is
+always the first 16 bytes of a cache line. That points at how cache lines
+reach the RAM rather than at cells that are bad. More than that is not
+known.
+
 ## What it found on one Vigor166
 
 - **The last MiB, through the cache:** 26 and 48 wrong blocks in two runs of
