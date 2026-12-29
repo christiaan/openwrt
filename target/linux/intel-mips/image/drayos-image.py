@@ -22,13 +22,17 @@ name that starts with "v166" and ends in ".bin": there it checks that the
 first word equals the file size and that the sum is right.
 
 Usage:
-  drayos-image.py LOADER.bin KERNEL.uImage OUTPUT OFFSET [VERSION]
+  drayos-image.py LOADER.bin KERNEL.uImage OUTPUT OFFSET [MODEL]
 """
 import struct
 import sys
 
 HEADER = 0x100
-MAX = 0xf00000
+# Per model: the boot loader's limit and what it wants at +0x08.
+MODELS = {
+    "v166": (0xf00000, b""),
+    "v2765": (0x2000000, b"rDkmfaaryTedecz"),
+}
 
 
 def main():
@@ -37,7 +41,9 @@ def main():
     loader = open(sys.argv[1], "rb").read()
     kernel = open(sys.argv[2], "rb").read()
     offset = int(sys.argv[4], 0)
-    version = sys.argv[5] if len(sys.argv) == 6 else "OpenWrt"
+    model = sys.argv[5] if len(sys.argv) == 6 else "v166"
+    limit, signature = MODELS[model]
+    version = "OpenWrt"
 
     if offset % 4 or HEADER + len(loader) > offset:
         sys.exit("loader of %d bytes does not fit in front of 0x%x"
@@ -50,7 +56,8 @@ def main():
     # "any product" where it looks at all.
     head = bytearray(HEADER)
     head[4:8] = b"\xff\xff\xff\xff"
-    head[0x18:0x1c] = b"v166"
+    head[0x08:0x08 + len(signature)] = signature
+    head[0x18:0x18 + len(model)] = model.encode()
     v = version.encode()[:31]
     head[0x20:0x20 + len(v)] = v
 
@@ -59,7 +66,7 @@ def main():
     body += kernel
     body += b"\0" * (-len(body) % 4)
     total = len(body) + 4
-    if total > MAX:
+    if total > limit:
         sys.exit("image of %d bytes is over the boot loader's limit" % total)
     body[0:4] = struct.pack(">I", total)
 

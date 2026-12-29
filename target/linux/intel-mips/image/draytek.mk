@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Image rules for the DrayTek Vigor166, a GRX350 board that boots from a
-# 16 MiB SPI NOR flash.
+# Image rules for DrayTek boards. The text below is about the Vigor166, a
+# GRX350 board that boots from a 16 MiB SPI NOR flash.
 #
 # Its boot loader is a U-Boot derivative, but it does not run bootcmd and it
 # does not start a uImage by itself. It wants the vendor's format at 0x100000
@@ -27,7 +27,8 @@
 
 # Where the boot loader puts the code is a matter of the board, so each
 # device names it: DRAYOS_LOADER_ADDR in its definition.
-DEVICE_VARS += DRAYOS_LOADER_ADDR
+# DRAYOS_MODEL is the name of the board in drayos-image.py.
+DEVICE_VARS += DRAYOS_LOADER_ADDR DRAYOS_MODEL
 DRAYOS_IMAGE_BASE := 0x86000000
 DRAYOS_KERNEL_OFFS := 0x10000
 
@@ -41,7 +42,7 @@ define Build/drayos-image
 		IMAGE_OFFS=$(DRAYOS_KERNEL_OFFS) \
 		compile loader.bin
 	$(TOPDIR)/target/linux/intel-mips/image/drayos-image.py \
-		$@.loader.bin $@ $@.new $(DRAYOS_KERNEL_OFFS)
+		$@.loader.bin $@ $@.new $(DRAYOS_KERNEL_OFFS) $(DRAYOS_MODEL)
 	mv $@.new $@
 	rm -rf $@.src $@.loader.bin
 endef
@@ -56,6 +57,7 @@ define Device/draytek_vigor166
   # leaves out less of the memory, see image/Config.in.
   DEVICE_DTS := draytek_vigor166$(if $(CONFIG_VIGOR166_RAM_TOP_8M),-ram-top-8m)
   DRAYOS_LOADER_ADDR := 0x80024000
+  DRAYOS_MODEL := v166
   # The loader unpacks either kernel, so the one with the root file system
   # inside is compressed as well. It is the image for the first
   # installation: the boot loader writes it, it runs from RAM, and
