@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan Baartse <christiaan@baartse.nl>
+Date: Tue, 29 Dec 2026 12:00:00 +0100
+Subject: net: lantiq: xrx500: serve port 6 of the first switch
+
+The Vigor2765ac has a socket behind PHY 6, on port 6 of the first switch.
+None of the three port tables had a complete entry for it: the link came
+up, but nothing was sent. The DMA channel and the dequeue port are the
+ones that lantiq_dmax.h names DMA2TX_CBM_P11_CLASS6.
+
+Signed-off-by: Christiaan Baartse <christiaan@baartse.nl>
+---
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_ports.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_ports.c
+@@ -232,10 +232,8 @@
+  * probe programs DQM and TMU state for. The vendor's remaining DQM-DMA rows
+  * are deliberately absent:
+  *
+- * deq 6 and 11 (dp 1 and 6) are real GSWIP-L ports, but no board here wires
+- * them and hdma_port_chan_tbl() has no channel for either, so admitting them
+- * would program egress state at probe for a port that does not exist on the
+- * board. - deq 12..17 are the
++ * deq 6 (dp 1) is a real GSWIP-L port, but no board here wires it and
++ * hdma_port_chan_tbl() has no channel for it. - deq 12..17 are the
+  * high-priority twins of the six LAN ports (AVM's intel,highprio-lan). They
+  * carry the same pmac values as the primaries, which take precedence in the
+  * lookup below, so these rows could never be selected even if they were here.
+@@ -252,6 +250,7 @@
+ 	{  8, 18, 2,  3 },
+ 	{  9, 19, 2,  4 },
+ 	{ 10, 20, 2,  5 },
++	{ 11, 21, 2,  6 },
+ 	{ 19, 28, 1, 15 },
+ };
+ 
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1871,6 +1871,11 @@
+ 	  .label = "DMA2TX_CBM_P10_CLASS5", .cbm_deq = 10 },
+ };
+ 
++static const struct port7_chan_desc port11_channels[] = {
++	{ .cid = DMA2TX, .pid = DMA2TX_PORT, .nid = DMA_CHANNEL_6,
++	  .label = "DMA2TX_CBM_P11_CLASS6", .cbm_deq = 11 },
++};
++
+ /*
+  * The WAN port (dp 15) egresses via CBM dequeue port 19 on a DIFFERENT
+  * CONTROLLER, not merely a different channel: AVM cbm_config.c's row for
+@@ -1907,6 +1912,9 @@
+ 	case 10:
+ 		*n = ARRAY_SIZE(port10_channels);
+ 		return port10_channels;
++	case 11:
++		*n = ARRAY_SIZE(port11_channels);
++		return port11_channels;
+ 	case 19:
+ 		*n = ARRAY_SIZE(port19_channels);
+ 		return port19_channels;
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -347,6 +347,7 @@
+ 	{ .dp_port = 3, .deq_port =  8, .tmu_qid = 18, .dma_chan = 3 },
+ 	{ .dp_port = 4, .deq_port =  9, .tmu_qid = 19, .dma_chan = 4 },
+ 	{ .dp_port = 5, .deq_port = 10, .tmu_qid = 20, .dma_chan = 5 },
++	{ .dp_port = 6, .deq_port = 11, .tmu_qid = 21, .dma_chan = 6 },
+ };
+ 
+ /*
