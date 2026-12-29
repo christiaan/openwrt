@@ -88,6 +88,22 @@ runs. These numbers include TCP and the test program, and TCP alone reaches
 
 MACsec and IPsec have not been measured.
 
+## Board and serial console
+
+| Top | Bottom |
+|-----|--------|
+| ![Top side of the Vigor166 board](docs/vigor166/board-top.jpg) | ![Bottom side of the Vigor166 board](docs/vigor166/board-bottom.jpg) |
+
+The GRX350 is under the heat spreader. The VRX618 is the chip marked
+`S9394L11` next to the 36 MHz crystal.
+
+The serial console is the four-pin header J1, labelled `VCC CONSOLE` and
+fitted ex factory. It runs at 115200 8N1. From pin 1, which the triangle
+marks: VCC, TXD, RXD, GND, named as the board sees them, so the board sends
+on TXD. Leave VCC unconnected. The installation does not need the console.
+
+![Header J1 with the label VCC CONSOLE](docs/vigor166/j1-console.jpg)
+
 ## Acknowledgements
 
 Special thanks to [grische](https://github.com/grische) for the
