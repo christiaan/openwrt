@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Tue, 29 Dec 2026 17:54:12 +0100
+Subject: crypto: eip97-xrx500: name the author of the port to the xRX500
+
+The files carry the copyright of the MediaTek driver they come from.
+What was changed for the xRX500 had no name: the big-endian CPU, the
+two interrupt lines, the handling of edges, the bounce buffers, the
+counters. Add the copyright line below the one of the original and a
+second MODULE_AUTHOR. eip97-regs.h stays as it is, the registers are
+those of the original.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/crypto/eip97-xrx500/eip97-aes.c      | 1 +
+ drivers/crypto/eip97-xrx500/eip97-platform.c | 2 ++
+ drivers/crypto/eip97-xrx500/eip97-platform.h | 1 +
+ drivers/crypto/eip97-xrx500/eip97-sha.c      | 1 +
+ 4 files changed, 5 insertions(+)
+
+diff --git a/drivers/crypto/eip97-xrx500/eip97-aes.c b/drivers/crypto/eip97-xrx500/eip97-aes.c
+index 6b655a329956..10c874876613 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-aes.c
++++ b/drivers/crypto/eip97-xrx500/eip97-aes.c
+@@ -5,6 +5,7 @@
+  * Driver for EIP97 AES acceleration.
+  *
+  * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
+  *
+  * Some ideas are from atmel-aes.c drivers.
+  */
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.c b/drivers/crypto/eip97-xrx500/eip97-platform.c
+index a6ce952afe2d..6f73070c875e 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.c
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.c
+@@ -3,6 +3,7 @@
+  * Driver for the EIP97 cryptographic accelerator of the Intel xRX500 SoCs.
+  *
+  * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
+  */
+ 
+ #include <linux/clk.h>
+@@ -856,4 +857,5 @@ module_platform_driver(mtk_crypto_driver);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Ryder Lee <ryder.lee@mediatek.com>");
++MODULE_AUTHOR("Marc Torlo <github@torlo.de>");
+ MODULE_DESCRIPTION("Driver for the EIP97 cryptographic accelerator of the Intel xRX500");
+diff --git a/drivers/crypto/eip97-xrx500/eip97-platform.h b/drivers/crypto/eip97-xrx500/eip97-platform.h
+index 2b0e7d094f85..ec3d654f6c1c 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-platform.h
++++ b/drivers/crypto/eip97-xrx500/eip97-platform.h
+@@ -7,6 +7,7 @@
+  * interrupt lines that are wired in this SoC.
+  *
+  * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
+  */
+ 
+ #ifndef __MTK_PLATFORM_H_
+diff --git a/drivers/crypto/eip97-xrx500/eip97-sha.c b/drivers/crypto/eip97-xrx500/eip97-sha.c
+index 6b378347790a..312505fbdc0c 100644
+--- a/drivers/crypto/eip97-xrx500/eip97-sha.c
++++ b/drivers/crypto/eip97-xrx500/eip97-sha.c
+@@ -7,6 +7,7 @@
+  * engine, drivers/crypto/mediatek/mtk-sha.c as it was in Linux 5.11:
+  *
+  * Copyright (c) 2016 Ryder Lee <ryder.lee@mediatek.com>
++ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
+  *
+  * What sits on top of it is new. The engine only ever continues a hash:
+  * it takes the state from the context, runs whole blocks through it and

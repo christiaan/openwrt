@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Tue, 29 Dec 2026 17:54:12 +0100
+Subject: MIPS: dts: intel-mips: vigor166: name the author
+
+The other device trees of the directory carry a copyright line, this
+one did not.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ arch/mips/boot/dts/intel-mips/draytek_vigor166.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+index b4f075cb07b6..bdebd4e7743c 100644
+--- a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
++++ b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+@@ -2,6 +2,8 @@
+ /*
+  * DrayTek Vigor166, a VDSL2 35b / G.fast modem.
+  *
++ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
++ *
+  * GRX350 rev 1.2, 128 MiB DDR3, 16 MiB SPI NOR flash (Macronix
+  * MX25L12835F), two Ethernet sockets on the SoC's integrated PHYs and a
+  * VRX618 DSL chip behind the third PCIe root complex. The boot loader is

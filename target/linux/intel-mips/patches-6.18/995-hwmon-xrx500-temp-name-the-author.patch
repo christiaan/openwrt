@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Tue, 29 Dec 2026 17:54:12 +0100
+Subject: hwmon: xrx500-temp: name the author
+
+The file said under which licence it is, but not whose it is and whom
+to ask. Add the copyright line and MODULE_AUTHOR.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ drivers/hwmon/xrx500-temp.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/hwmon/xrx500-temp.c b/drivers/hwmon/xrx500-temp.c
+index ff74284f3db4..7e0c4211b3fd 100644
+--- a/drivers/hwmon/xrx500-temp.c
++++ b/drivers/hwmon/xrx500-temp.c
+@@ -2,6 +2,8 @@
+ /*
+  * Temperature sensor of the Intel xRX500 SoCs (GRX350, GRX550)
+  *
++ * Copyright (C) 2026 Marc Torlo <github@torlo.de>
++ *
+  * The sensor has two registers in the chiptop block. It does not run by
+  * itself: it is powered up, a conversion is started, and the reading is
+  * there when the data register says so. The sequence and the conversion of
+@@ -168,5 +170,6 @@ static struct platform_driver xrx500_temp_driver = {
+ };
+ module_platform_driver(xrx500_temp_driver);
+ 
++MODULE_AUTHOR("Marc Torlo <github@torlo.de>");
+ MODULE_DESCRIPTION("Temperature sensor of the Intel xRX500 SoCs");
+ MODULE_LICENSE("GPL");
