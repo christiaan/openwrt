@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc Torlo <github@torlo.de>
+Date: Tue, 29 Dec 2026 19:01:00 +0100
+Subject: MIPS: dts: intel-mips: vigor166: put the note on the SPI pins back to
+ the controller
+
+The comment about the pins of the SPI controller stood in front of
+&ssc0. The nodes of the temperature sensor and of the crypto engine
+were added between the two, and it ended up above &tsens. Move it back.
+
+No change of the device tree blob.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Marc Torlo <github@torlo.de>
+---
+ arch/mips/boot/dts/intel-mips/draytek_vigor166.dts | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+index bdebd4e7743c..1b51a3e4d5db 100644
+--- a/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
++++ b/arch/mips/boot/dts/intel-mips/draytek_vigor166.dts
+@@ -161,12 +161,6 @@ &cbm {
+ 	status = "okay";
+ };
+ 
+-/*
+- * The boot loader leaves pins 16, 17 and 18 on function 1 (clock,
+- * transmit, receive) and pin 15 on function 1, which is the controller's
+- * chip-select output 1 ("sf probe 1" in the boot loader). No pinctrl
+- * state is requested, so the pins stay as they are.
+- */
+ &tsens {
+ 	status = "okay";
+ };
+@@ -179,6 +173,12 @@ &eip97 {
+ 	status = "okay";
+ };
+ 
++/*
++ * The boot loader leaves pins 16, 17 and 18 on function 1 (clock,
++ * transmit, receive) and pin 15 on function 1, which is the controller's
++ * chip-select output 1 ("sf probe 1" in the boot loader). No pinctrl
++ * state is requested, so the pins stay as they are.
++ */
+ &ssc0 {
+ 	/*
+ 	 * The driver numbers the chip-select outputs from base-cs. Its
