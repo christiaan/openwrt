@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan Baartse <christiaan@baartse.nl>
+Date: Tue, 29 Dec 2026 12:00:00 +0100
+Subject: wifi: mt76: accept an EEPROM cell without precalibration
+
+The MT7615 asks for its EEPROM with the precalibration data behind it.
+Boards without that data have a cell of 1 KiB, which was refused, so the
+calibration of the board was not used.
+
+Signed-off-by: Christiaan Baartse <christiaan@baartse.nl>
+---
+--- a/eeprom.c
++++ b/eeprom.c
+@@ -137,12 +137,13 @@
+ 	if (IS_ERR(data))
+ 		return PTR_ERR(data);
+ 
+-	if (retlen < len) {
++	/* MT7615 asks for 1 KiB plus precalibration most boards do not have */
++	if (retlen < min(len, 1024)) {
+ 		ret = -EINVAL;
+ 		goto exit;
+ 	}
+ 
+-	memcpy(eep, data, len);
++	memcpy(eep, data, min_t(size_t, len, retlen));
+ 
+ exit:
+ 	kfree(data);
