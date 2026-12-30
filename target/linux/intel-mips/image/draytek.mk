@@ -9,7 +9,8 @@
 #
 #   +0x000  the length of the image, at most 0xf00000
 #   +0x004  a header that it does not read for starting
-#   +0x100  code: it copies 512 KiB from here to 0x80024000 and jumps there
+#   +0x100  code: it copies 512 KiB from here to an address of its own and
+#           jumps there, 0x80024000 on the Vigor166
 #   end     the complement of the sum of all words before
 #
 # and it reads the whole image to 0x86000000 before it does that. So the
@@ -24,7 +25,9 @@
 # 192.168.1.1 for a file whose name starts with "v166" and ends in ".bin",
 # checks the length and the sum and writes it to 0x100000.
 
-DRAYOS_LOADER_ADDR := 0x80024000
+# Where the boot loader puts the code is a matter of the board, so each
+# device names it: DRAYOS_LOADER_ADDR in its definition.
+DEVICE_VARS += DRAYOS_LOADER_ADDR
 DRAYOS_IMAGE_BASE := 0x86000000
 DRAYOS_KERNEL_OFFS := 0x10000
 
@@ -52,6 +55,7 @@ define Device/draytek_vigor166
   # CONFIG_VIGOR166_RAM_TOP_8M: the same board with a device tree that
   # leaves out less of the memory, see image/Config.in.
   DEVICE_DTS := draytek_vigor166$(if $(CONFIG_VIGOR166_RAM_TOP_8M),-ram-top-8m)
+  DRAYOS_LOADER_ADDR := 0x80024000
   # The loader unpacks either kernel, so the one with the root file system
   # inside is compressed as well. It is the image for the first
   # installation: the boot loader writes it, it runs from RAM, and
