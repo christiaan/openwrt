@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan Baartse <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 23:00:00 +0100
+Subject: net: dsa: lantiq: follow stations that move off the switch
+
+A phone that was seen on a socket and then joins over Wi-Fi gets no
+address: the switch still holds it against the socket and drops what is
+sent to it. The processor port of the xRX500 does not learn, so nothing
+corrects that entry.
+
+Let the core add stations behind foreign interfaces to the processor
+port, and file those entries under the forwarding domain of the bridge.
+They went into a domain of the processor port that no lookup runs in.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Christiaan Baartse <christiaan@baartse.nl>
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -364,6 +364,7 @@ struct gswip_vlan {
+ 	struct net_device *bridge;
+ 	u16 vid;
+ 	u8 fid;
++	u8 bridge_num;
+ };
+ 
+ struct gswip_priv {
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -958,6 +958,7 @@ static int gswip_vlan_active_create(struct gswip_priv *priv,
+ 	priv->vlans[idx].bridge = bridge;
+ 	priv->vlans[idx].vid = vid;
+ 	priv->vlans[idx].fid = fid;
++	priv->vlans[idx].bridge_num = 0;
+ 
+ 	return idx;
+ }
+@@ -1113,6 +1114,20 @@ static int gswip_vlan_remove(struct gswip_priv *priv,
+  */
+ static void gswip_port_fast_age(struct dsa_switch *ds, int port);
+ 
++/* The entry every bridge has for as long as it has a port on this switch */
++static struct gswip_vlan *gswip_bridge_find(struct gswip_priv *priv,
++					    const struct net_device *bridge)
++{
++	int i;
++
++	for (i = priv->hw_info->max_ports; i < ARRAY_SIZE(priv->vlans); i++)
++		if (priv->vlans[i].bridge == bridge &&
++		    priv->vlans[i].vid == GSWIP_VLAN_UNAWARE_PVID)
++			return &priv->vlans[i];
++
++	return NULL;
++}
++
+ static int gswip_port_bridge_join(struct dsa_switch *ds, int port,
+ 				  struct dsa_bridge bridge,
+ 				  bool *tx_fwd_offload,
+@@ -1120,6 +1135,7 @@ static int gswip_port_bridge_join(struct dsa_switch *ds, int port,
+ {
+ 	struct net_device *br = bridge.dev;
+ 	struct gswip_priv *priv = ds->priv;
++	struct gswip_vlan *vlan;
+ 	int err;
+ 
+ 	/* Set up the VLAN for VLAN-unaware bridging for this port, and remove
+@@ -1131,6 +1147,14 @@ static int gswip_port_bridge_join(struct dsa_switch *ds, int port,
+ 	if (err)
+ 		return err;
+ 
++	/* Kept for the address table: the processor port is in no bridge, and
++	 * the last port to leave has already forgotten its own by the time the
++	 * addresses of the bridge are removed.
++	 */
++	vlan = gswip_bridge_find(priv, br);
++	if (vlan)
++		vlan->bridge_num = bridge.num;
++
+ 	err = gswip_add_single_port_br(priv, port, false);
+ 	if (err)
+ 		goto err_vlan;
+@@ -1360,12 +1384,15 @@ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+ 
+ 	/* Where the model confines the destination lookup to a forwarding
+ 	 * domain, the entry has to be planted in the domain that lookup runs
+-	 * in - the port's own - rather than in the one the VLAN tables carry,
+-	 * or it is never found. The port is in @bridge here, so the two ways
+-	 * of naming the domain agree.
++	 * in - that of the bridge - rather than in the one the VLAN tables
++	 * carry, or it is never found. @port may be the processor port, which
++	 * has no domain of its own that a bridged port looks in.
+ 	 */
+ 	if (priv->hw_info->port_set_fid) {
+-		fid = gswip_port_fid(priv, port);
++		struct gswip_vlan *vlan = gswip_bridge_find(priv, bridge);
++
++		if (vlan && vlan->bridge_num)
++			fid = vlan->bridge_num;
+ 	} else {
+ 		for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+ 			if (priv->vlans[i].bridge == bridge) {
+@@ -2102,6 +2129,14 @@ int gswip_probe_common(struct gswip_priv *priv, u32 version)
+ 	if (priv->hw_info->port_set_fid)
+ 		priv->ds->max_num_bridges = priv->hw_info->max_ports;
+ 
++	/* The processor port does not learn on these models. A station that
++	 * moves from a wire to an interface outside the switch, such as Wi-Fi,
++	 * would keep its old entry and get nothing until that ages out, so have
++	 * the core add such stations to the processor port.
++	 */
++	if (priv->hw_info->port_set_fid)
++		priv->ds->assisted_learning_on_cpu_port = true;
++
+ 	/* The hardware has the 'major/minor' version bytes in the wrong order
+ 	 * preventing numerical comparisons. Construct a 16-bit unsigned integer
+ 	 * having the REV field as most significant byte and the MOD field as
