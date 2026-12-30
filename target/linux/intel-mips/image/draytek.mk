@@ -80,3 +80,27 @@ define Device/draytek_vigor166
 	kmod-hwmon-xrx500-temp
 endef
 TARGET_DEVICES += draytek_vigor166
+
+# The Vigor2765 starts the same format from its NAND, at another address. Its
+# boot loader also wants a signature in the header, see drayos-image.py.
+define Device/draytek_vigor2765ac
+  DEVICE_VENDOR := DrayTek
+  DEVICE_MODEL := Vigor2765ac
+  SOC := xrx500
+  DEFAULT := n
+  DEVICE_DTS := draytek_vigor2765ac
+  DRAYOS_LOADER_ADDR := 0x80022000
+  DRAYOS_MODEL := v2765
+  KERNEL := kernel-bin | append-dtb | lzma | uImage lzma | \
+	drayos-image
+  KERNEL_INITRAMFS := $$(KERNEL)
+  KERNEL_SIZE := 8192k
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+  DEVICE_PACKAGES := kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware \
+	kmod-leds-lgm-sso kmod-leds-gpio kmod-mt7615e kmod-mt7615-firmware \
+	wpad-basic-mbedtls nand-utils kmod-hwmon-xrx500-temp
+endef
+TARGET_DEVICES += draytek_vigor2765ac

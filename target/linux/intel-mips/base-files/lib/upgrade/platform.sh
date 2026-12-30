@@ -28,9 +28,9 @@ REQUIRE_IMAGE_METADATA=1
 
 INTEL_MIPS_KERNEL_SLOTS="kernel0 kernel1"
 
-# head and sha256sum are not in switch_to_ramfs()'s default list, and the
+# head, tail, hexdump and sha256sum are not in switch_to_ramfs()'s default list, and the
 # readback below cannot run without them.
-RAMFS_COPY_BIN='head sha256sum'
+RAMFS_COPY_BIN='head tail hexdump sha256sum'
 
 # Attach the ubi partition if nothing has attached it yet, and echo the ubi
 # device. Deliberately not nand_attach_ubi(): that one falls back to
@@ -113,6 +113,40 @@ platform_write_kernel_slot() {
 	echo "$slot written and verified"
 }
 
+# DrayTek Vigor2765: one kernel in the vendor's image format, checked by the
+# boot loader. Everything is verified before the first write. The root file
+# system goes first, so the kernel is only replaced once that has worked.
+platform_do_upgrade_vigor2765() {
+	local file="$1"
+	local cmd board_dir klen kwant kernel=/tmp/kernel.drayboot
+
+	cmd="$(identify_if_gzip "$file")cat"
+	nand_verify_tar_file "$file" "$cmd" || nand_do_upgrade_failed
+
+	if [ -z "$(find_mtd_index kernel)" ] || [ -z "$(find_mtd_index ubi)" ]; then
+		echo "the flash map has no kernel or ubi partition; refusing."
+		nand_do_upgrade_failed
+	fi
+
+	board_dir="$($cmd < "$file" | tar tf - | sed -ne '/^sysupgrade-.*\/$/{s|/$||;p;q;}')"
+	[ -n "$board_dir" ] || nand_do_upgrade_failed
+	$cmd < "$file" | tar xOf - "$board_dir/kernel" > "$kernel"
+	klen="$(wc -c < "$kernel")"
+	kwant="$(sha256sum < "$kernel" | cut -d' ' -f1)"
+	if [ "$klen" -gt 8388608 ] || [ "${#kwant}" != 64 ] ||
+	   [ "$(head -c 23 "$kernel" | tail -c 15)" != "rDkmfaaryTedecz" ] ||
+	   [ "$(head -c 4 "$kernel" | hexdump -v -e '4/1 "%02x"')" != "$(printf %08x "$klen")" ]; then
+		echo "the image carries no usable kernel; refusing."
+		nand_do_upgrade_failed
+	fi
+
+	CI_KERNPART=none
+	nand_do_flash_file "$file" "$cmd" || nand_do_upgrade_failed
+	platform_write_kernel_slot kernel "$kernel" "$klen" "$kwant" ||
+		nand_do_upgrade_failed
+	nand_do_upgrade_success
+}
+
 platform_do_upgrade() {
 	local ubidev board_dir slot klen kwant tool
 	local cmd kernel=/tmp/kernel.eva
@@ -124,6 +158,9 @@ platform_do_upgrade() {
 		PART_NAME=firmware
 		default_do_upgrade "$1"
 		return
+		;;
+	draytek,vigor2765ac)
+		platform_do_upgrade_vigor2765 "$1"
 		;;
 	avm,fritz7560|avm,fritz7580|avm,fritz7583-vdsl|avm,fritz7590|\
 	avm,fritz7590ax|avm,fritz7590ax-v2)

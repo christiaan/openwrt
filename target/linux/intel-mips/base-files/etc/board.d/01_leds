@@ -127,6 +127,17 @@ avm,fritz7590|avm,fritz7590ax|avm,fritz7590ax-v2)
 	#
 	ucidef_set_led_netdev "wan" "WAN" "green:fon" "wan"
 	;;
+draytek,vigor2765ac)
+	#
+	# phy0 is the 2.4 GHz half of the MT7615, phy1 the 5 GHz half. The
+	# names have to track draytek_vigor2765ac.dts.
+	#
+	for port in 1 2 3 4; do
+		ucidef_set_led_netdev "lan$port" "LAN$port" "green:lan-$port" "lan$port" "link tx rx"
+	done
+	ucidef_set_led_wlan "wlan2g" "WLAN2G" "green:wlan-2ghz" "phy0tpt"
+	ucidef_set_led_wlan "wlan5g" "WLAN5G" "green:wlan-5ghz" "phy1tpt"
+	;;
 draytek,vigor166)
 	#
 	# The lamps P1 and P2 are wired to GPIOs of the SoC and not to the

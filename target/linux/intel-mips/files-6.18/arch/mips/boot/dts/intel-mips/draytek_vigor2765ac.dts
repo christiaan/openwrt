@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DrayTek Vigor2765ac
+ *
+ * GRX500 rev 1.2, 256 MiB DDR3, 128 MiB SLC NAND (Macronix MX30LF1G28AD),
+ * 256 KiB SPI NOR (MX25L2006E), MT7615 on PCIe RC0 and a VRX518 DSL chip on
+ * RC2. Boot loader "Vigor2765/2766/2763-DrayBoot-v18", console on J1 at
+ * 115200 baud.
+ *
+ * Only the vendor's firmware copy 1 is used. Everything else on both flash
+ * chips is read-only. No bad block table on the flash is requested, as Linux
+ * would write to the vendor's.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "xrx500.dtsi"
+
+/ {
+	model = "DrayTek Vigor2765ac";
+	compatible = "draytek,vigor2765ac", "intel,xrx500";
+
+	aliases {
+		serial0 = &asc0;
+		led-boot = &led_wps_green;
+		led-failsafe = &led_wps_yellow;
+		led-upgrade = &led_wps_green;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "";
+	};
+
+	/*
+	 * Both are low while pressed. Polled, because the GPIO banks publish
+	 * no interrupt domain. The boot loader reads the reset key as well.
+	 * The vendor OS uses the other one for Wi-Fi on/off and for WPS.
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * The front panel, on the shift register. gpio-leds and not the LED part
+	 * of the SSO driver, as that ignores GPIO_ACTIVE_LOW. The light WPS has a
+	 * green and a yellow half, together they look orange; it shows the state
+	 * of the system. The light PWR is not on an output that is known.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <4>;
+			gpios = <&ssogpio 0 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <1>;
+			gpios = <&ssogpio 1 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <2>;
+			gpios = <&ssogpio 2 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <3>;
+			gpios = <&ssogpio 3 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_wps_green: led-6 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&ssogpio 6 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-8 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&ssogpio 8 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-9 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN_5GHZ;
+			gpios = <&ssogpio 9 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-10 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN_2GHZ;
+			gpios = <&ssogpio 10 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_wps_yellow: led-14 {
+			color = <LED_COLOR_ID_YELLOW>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&ssogpio 14 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	/*
+	 * The boot loader reports 224 MiB, the vendor OS 256 MiB. The top 32 MiB
+	 * passed a test of nine hours for the lost writes of the Vigor166.
+	 */
+	memory@20000000 {
+		device_type = "memory";
+		reg = <0x20000000 0x10000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * Below the kernel load address. The first page holds the
+		 * mailbox the secondary VPEs are parked on (the vendor OS
+		 * writes to 0xa0000168 and 0xa0000218).
+		 */
+		firmware-low@20000000 {
+			reg = <0x20000000 0x500000>;
+			no-map;
+		};
+
+		/* Packet buffer pools, same sizes as on the Vigor166. */
+		cbm_std_pool: cbm-std-pool@28000000 {
+			reg = <0x28000000 0xc00000>;
+			no-map;
+		};
+
+		cbm_jbo_pool: cbm-jbo-pool@28c00000 {
+			reg = <0x28c00000 0x400000>;
+			no-map;
+		};
+	};
+};
+
+&cbm {
+	memory-region = <&cbm_std_pool>, <&cbm_jbo_pool>;
+	memory-region-names = "std-pool", "jumbo-pool";
+	status = "okay";
+};
+
+&gswl {
+	status = "okay";
+
+	gphy_fw: gphy-fw {
+		compatible = "lantiq,xrx500-gphy-fw";
+		firmware-name = "lantiq/xrx500-phy-fw.bin";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		gphy@f8a {
+			reg = <0xf8a>;
+			resets = <&rcu_reset0 29 28>;
+			reset-names = "gphy";
+		};
+
+		gphy@f8e {
+			reg = <0xf8e>;
+			resets = <&rcu_reset0 28 23>;
+			reset-names = "gphy";
+		};
+
+		gphy@f92 {
+			reg = <0xf92>;
+			resets = <&rcu_reset0 26 22>;
+			reset-names = "gphy";
+		};
+
+		/* The fifth PHY has the WAN/P4 socket. The fourth (f96) has none. */
+		gphy@f9a {
+			reg = <0xf9a>;
+			resets = <&rcu_reset0 31 30>;
+			reset-names = "gphy";
+		};
+	};
+
+	mdio {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		gphy2: ethernet-phy@2 {
+			compatible = "ethernet-phy-idd565.a409",
+				     "ethernet-phy-ieee802.3-c22";
+			reg = <0x02>;
+		};
+
+		gphy3: ethernet-phy@3 {
+			compatible = "ethernet-phy-idd565.a409",
+				     "ethernet-phy-ieee802.3-c22";
+			reg = <0x03>;
+		};
+
+		gphy4: ethernet-phy@4 {
+			compatible = "ethernet-phy-idd565.a409",
+				     "ethernet-phy-ieee802.3-c22";
+			reg = <0x04>;
+		};
+
+		gphy6: ethernet-phy@6 {
+			compatible = "ethernet-phy-idd565.a409",
+				     "ethernet-phy-ieee802.3-c22";
+			reg = <0x06>;
+		};
+	};
+
+	/* Sockets P1, P2, P3 and WAN/P4, checked with a cable. */
+	ports {
+		port@2 {
+			reg = <2>;
+			label = "lan1";
+			phy-mode = "internal";
+			phy-handle = <&gphy2>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan2";
+			phy-mode = "internal";
+			phy-handle = <&gphy3>;
+		};
+
+		port@4 {
+			reg = <4>;
+			label = "lan3";
+			phy-mode = "internal";
+			phy-handle = <&gphy4>;
+		};
+
+		port@6 {
+			reg = <6>;
+			label = "lan4";
+			phy-mode = "internal";
+			phy-handle = <&gphy6>;
+		};
+	};
+};
+
+/* The vendor's ECC layout: its flash contents read back without errors. */
+&ebu_nand {
+	status = "okay";
+	lantiq,cs = <1>;
+
+	nand@0 {
+		reg = <0>;
+		label = "nand-raw";
+		nand-ecc-mode = "soft";
+		nand-ecc-algo = "bch";
+		nand-ecc-strength = <8>;
+		nand-ecc-step-size = <512>;
+
+		/*
+		 * The vendor's firmware copy 1 is 0x1380000-0x3380000. The
+		 * boot loader reads a length from its first word, checks the
+		 * sum and starts it. When that fails it writes copy 2, inside
+		 * vendor-backup, over copy 1.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "vendor-low";
+				reg = <0x0 0x1380000>;
+				read-only;
+			};
+
+			partition@1380000 {
+				label = "kernel";
+				reg = <0x1380000 0x800000>;
+			};
+
+			partition@1b80000 {
+				label = "ubi";
+				reg = <0x1b80000 0x1800000>;
+			};
+
+			partition@3380000 {
+				label = "vendor-backup";
+				reg = <0x3380000 0x4c80000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&ssc0 {
+	base-cs = <0>;
+	status = "okay";
+
+	flash@1 {
+		compatible = "jedec,spi-nor";
+		reg = <1>;
+		label = "spi-cs1";
+		spi-max-frequency = <10000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "spi-all";
+				reg = <0x0 0x40000>;
+				read-only;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					eeprom_wifi: eeprom@3e100 {
+						reg = <0x3e100 0x400>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/* MT7615, reset through output 13 of the shift register below. */
+&pcie_phy0 {
+	status = "okay";
+	intel,ssc-enable = <1>;
+};
+
+&pcie0 {
+	status = "okay";
+	reset-gpios = <&ssogpio 13 GPIO_ACTIVE_LOW>;
+	intel,inbound-swap = <1>;
+	intel,outbound-swap = <0>;
+
+	pcie@0 {
+		reg = <0 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		ranges;
+
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0 0 0 0 0>;
+			nvmem-cells = <&eeprom_wifi>;
+			nvmem-cell-names = "eeprom";
+		};
+	};
+};
+
+&pinctrl {
+	pinctrl_ledc: led-pins {
+		pins = <4>, <5>, <6>;
+		function = "led";
+		pinmux = <1>, <1>, <1>;
+		groups = "led";
+	};
+};
+
+/ {
+	sso_fpid: clock-8000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <8000>;
+	};
+
+	ssogpio: ssogpio@16d00000 {
+		compatible = "intel,grx500-ssoled", "syscon";
+		reg = <0x16d00000 0x2cc>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <16>;
+		clocks = <&cgu GCLK_SSO>, <&sso_fpid>;
+		clock-names = "sso", "fpid";
+		intel,sso-update-rate-hz = <250000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_ledc>;
+
+		/*
+		 * The VRX518 DSL chip has no driver, so it is held in reset. It
+		 * runs when this output is low, which it is after a start. To
+		 * work on DSL, drop this node and enable pcie_phy2, with
+		 * intel,ssc-enable = <1>, and pcie2, with
+		 * reset-gpios = <&ssogpio 5 GPIO_ACTIVE_HIGH>,
+		 * intel,inbound-swap = <1> and intel,outbound-swap = <0>.
+		 */
+		dsl-reset-hog {
+			gpio-hog;
+			gpios = <5 GPIO_ACTIVE_HIGH>;
+			output-high;
+			line-name = "dsl-reset";
+		};
+
+		ssoled {
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};
+
+&tsens {
+	status = "okay";
+};

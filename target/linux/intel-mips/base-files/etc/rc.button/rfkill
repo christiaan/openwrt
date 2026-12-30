@@ -11,6 +11,8 @@
 # the stock /etc/rc.button/reset long-press branch does. A short press
 # keeps the stock rfkill behaviour (toggle all wifi-devices).
 #
+# The Vigor2765ac has a reset button, so there a long press does nothing.
+#
 # Everything below the factory-reset branch is verbatim stock rfkill.
 
 [ "${ACTION}" = "released" -o -n "${TYPE}" ] || exit 0
@@ -23,6 +25,8 @@
 # early boot) and backgrounds the reset so the hotplug handler can
 # return.
 if [ "${ACTION}" = "released" -a -z "${TYPE}" ] && [ "${SEEN:-0}" -ge 5 ]; then
+	[ "$(board_name)" = "draytek,vigor2765ac" ] && return 0
+
 	OVERLAY="$( grep ' /overlay ' /proc/mounts )"
 	if [ -n "$OVERLAY" ]; then
 		echo "FACTORY RESET" > /dev/console
