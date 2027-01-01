@@ -101,6 +101,6 @@ define Device/draytek_vigor2765ac
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   DEVICE_PACKAGES := kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware \
 	kmod-leds-lgm-sso kmod-leds-gpio kmod-mt7615e kmod-mt7615-firmware \
-	wpad-basic-mbedtls nand-utils kmod-hwmon-xrx500-temp
+	wpad-basic-mbedtls nand-utils kmod-hwmon-xrx500-temp kmod-xrx500-pae
 endef
 TARGET_DEVICES += draytek_vigor2765ac

@@ -107,3 +107,21 @@ define KernelPackage/crypto-hw-eip97-xrx500/description
 endef
 
 $(eval $(call KernelPackage,crypto-hw-eip97-xrx500))
+
+define KernelPackage/xrx500-pae
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Intel xRX500 packet accelerator
+  KCONFIG:=CONFIG_INTEL_XRX500_PAE
+  FILES:=$(LINUX_DIR)/drivers/net/ethernet/lantiq/xrx500-pae.ko
+  DEPENDS:=@TARGET_intel_mips +kmod-dsa-lantiq-gswip-xrx500 +kmod-nf-flow
+  AUTOLOAD:=$(call AutoProbe,xrx500-pae)
+endef
+
+define KernelPackage/xrx500-pae/description
+  Hardware flow offloading for boards that do not use the second switch of
+  the SoC for sockets. It routes IPv4 TCP and UDP connections without the
+  processor. It does nothing until hardware flow offloading is switched on
+  in the firewall.
+endef
+
+$(eval $(call KernelPackage,xrx500-pae))

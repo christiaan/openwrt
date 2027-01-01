@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan Baartse <christiaan@baartse.nl>
+Date: Fri, 1 Jan 2027 15:00:00 +0100
+Subject: net: lantiq: xrx500: build the packet accelerator
+
+The driver itself is drivers/net/ethernet/lantiq/xrx500-pae.c in
+files-6.18. It is a module of its own and uses two channels of the DMA
+driver, which so far had no users outside its own module.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Christiaan Baartse <christiaan@baartse.nl>
+---
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1323,6 +1323,7 @@ int ltq_request_dma(u32 chan, const char
+ 		 nid, device_id ? device_id : "(unnamed)");
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_request_dma);
+ 
+ /*
+  * ltq_free_dma — AVM hdma.c:2268-2281 verbatim. Inverse of ltq_request_dma:
+@@ -1372,6 +1373,7 @@ int ltq_dma_chan_on(u32 chan)
+ 	dma_chan_on(pch);
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_dma_chan_on);
+ 
+ /*
+  * dma_chan_off / ltq_dma_chan_off — AVM hdma.c:758-788 verbatim. Spins up
+@@ -1455,6 +1457,7 @@ int ltq_dma_chan_reset(u32 chan)
+ 	pch->desc_configured = false;
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_dma_chan_reset);
+ 
+ /*
+  * Writes DMA_CI_DEFAULT (= DMA_CI_EOP | DMA_CI_DESCPT) to the per-channel
+@@ -1485,6 +1488,7 @@ int ltq_dma_chan_irq_enable(u32 chan)
+ 	dma_chan_irq_enable(pch);
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_dma_chan_irq_enable);
+ 
+ /*
+  * Do not clear the top-level DMA_IRNEN channel bit. The vendor's
+@@ -1716,6 +1720,7 @@ int ltq_dma_chan_desc_free(u32 chan)
+ 	pch->desc_configured = false;
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_free);
+ 
+ /*
+  * ltq_dma_chan_pseudo_irq_handler_callback_cfg — AVM hdma.c:2107-2122
+@@ -1736,6 +1741,7 @@ int ltq_dma_chan_pseudo_irq_handler_call
+ 	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_dma_chan_pseudo_irq_handler_callback_cfg);
+ 
+ /*
+  * The DMA_CS-select-before-CDBA/CDLEN-write ordering is silicon-mandatory —
+@@ -1775,6 +1781,7 @@ int ltq_dma_chan_desc_cfg(u32 chan, dma_
+ 	pch->desc_configured = true;
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_cfg);
+ 
+ /*
+  * ltq_dma_chan_get_curr_desc_addr - returns the physical address of the
+--- a/drivers/net/ethernet/lantiq/Kconfig
++++ b/drivers/net/ethernet/lantiq/Kconfig
+@@ -55,4 +55,15 @@ config INTEL_XRX500_CBM_CONDUIT
+ 
+ 	  Say N unless you are bringing this datapath up.
+ 
++config INTEL_XRX500_PAE
++	tristate "xRX500 packet accelerator"
++	depends on INTEL_XRX500_CBM_CONDUIT && NET_DSA
++	depends on NF_FLOW_TABLE || !NF_FLOW_TABLE
++	help
++	  Hardware flow offloading on the second switch macro, for boards
++	  where that macro has no sockets of its own. Routed IPv4 TCP and
++	  UDP connections then pass without the processor.
++
++	  It does nothing until a flow table asks for hardware offloading.
++
+ endif # INTEL_XRX500_NET
+--- a/drivers/net/ethernet/lantiq/Makefile
++++ b/drivers/net/ethernet/lantiq/Makefile
+@@ -20,3 +20,7 @@ intel-xrx500-bm-y += tmu/tmu_init.o tmu/
+ # path calls MIPS cache maintenance which is not exported to modules.
+ #
+ obj-$(CONFIG_INTEL_XRX500_CBM_CONDUIT) += xrx500-cbm.o
++
++# The parser microcode comes from the switch driver.
++obj-$(CONFIG_INTEL_XRX500_PAE) += xrx500-pae.o
++CFLAGS_xrx500-pae.o := -I$(srctree)/drivers/net/dsa/lantiq -I$(src)/dma
